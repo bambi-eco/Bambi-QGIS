@@ -770,8 +770,8 @@ class ConfigurationTabMixin:
             "here. The sample implementations (Configuration → Project → "
             "Download sample implementations…) show the interface - the "
             "built-in detector itself, Microsoft's Overhead Wildlife "
-            "Locator (OWL) and DroneMegaDetector. " + FOLDER_NOTE + " "
-            + DEPENDENCY_NOTE)
+            "Locator (OWL) and DroneMegaDetector. "
+            f"{FOLDER_NOTE} {DEPENDENCY_NOTE}")
         custom_det_info.setWordWrap(True)
         custom_det_info.setTextFormat(Qt.TextFormat.RichText)
         custom_det_info.setStyleSheet("color: gray; font-size: 10px;")

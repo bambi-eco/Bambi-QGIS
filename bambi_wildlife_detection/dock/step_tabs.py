@@ -1516,7 +1516,7 @@ class StepTabsMixin:
         'Matched' embeds both, so every camera it covers is checked before any
         of them is started - half an embedding run is the worst outcome here.
         """
-        from ..core import classification, geo_crops, hf_access, store
+        from ..core import classification, hf_access, store
         from ..core import track_store
 
         config = self.get_config()

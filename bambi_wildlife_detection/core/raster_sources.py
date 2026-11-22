@@ -21,7 +21,7 @@ frame in between uses the nearest central frame's integral.
 
 import os
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence
 
 PERSPECTIVE = "perspective"
 GEOTIFF = "geotiff"

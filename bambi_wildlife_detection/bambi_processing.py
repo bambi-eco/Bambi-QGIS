@@ -3750,8 +3750,7 @@ class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
         return classification.CropResolver(
             suffix, boxes["t"], boxes["w"], partner_of_primary, read_image,
             world_boxes=world_boxes, to_pixel=geo_crops.geo_box_to_pixel,
-            config=
-            classification.CropConfig(
+            config=classification.CropConfig(
                 padding=float(config.get("classification_crop_padding", 0.25)),
                 size=int(config.get("classification_crop_size", 224)),
                 letterbox=bool(config.get("classification_letterbox", True))))
@@ -4678,12 +4677,12 @@ class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
             custom.close()
         if on_geotiffs and log_fn:
             if missing_rasters:
+                why = (" - ALFS integrals exist for the central frames "
+                       "of sampling mode only"
+                       if rasters.kind == raster_sources.ALFS else
+                       " - export them to include them")
                 log_fn(f"{missing_rasters} selected frame(s) have no raster "
-                       "of their own and were skipped"
-                       + (" - ALFS integrals exist for the central frames "
-                          "of sampling mode only"
-                          if rasters.kind == raster_sources.ALFS else
-                          " - export them to include them"))
+                       f"of their own and were skipped{why}")
             if outside_frame:
                 log_fn(f"{outside_frame} box(es) could not be placed in "
                        "their camera frame (outside the DEM or the frame) "
@@ -6262,13 +6261,13 @@ class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
                       row_count=n_tracks, log_fn=log_fn)
         if log_fn:
             left = len(detections) - len(assignment)
-            log_fn(f"Tracking complete: {n_tracks} tracks, "
-                   f"{len(assignment)} detections"
-                   + (f" ({left} left untracked)" if left else "")
-                   + (f", {n_filled} gap frame(s) interpolated"
+            untracked = f" ({left} left untracked)" if left else ""
+            filled = (f", {n_filled} gap frame(s) interpolated"
                       if n_filled else "")
-                   + ("" if tracker.interpolate else
-                      " - no interpolation: not applicable to this tracker"))
+            no_gaps = ("" if tracker.interpolate else
+                       " - no interpolation: not applicable to this tracker")
+            log_fn(f"Tracking complete: {n_tracks} tracks, "
+                   f"{len(assignment)} detections{untracked}{filled}{no_gaps}")
 
     def _write_pixel_tracks(self, config: Dict[str, Any], camera_suffix: str,
                             log_fn=None):
@@ -8386,8 +8385,9 @@ class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
         :param cancel_check: Callable returning True if the run was cancelled
         """
         try:
-            import rasterio
-            from rasterio.merge import merge as rio_merge
+            # only asked for here, so that a missing rasterio is said at once
+            import rasterio  # noqa: F401
+            from rasterio.merge import merge as rio_merge  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 f"rasterio is required for orthomosaic generation.\n"

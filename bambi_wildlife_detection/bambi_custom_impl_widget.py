@@ -141,9 +141,9 @@ def describe(spec: dict, kind: str, camera: str = "", task: str = "",
     if os.path.isfile(path):
         present, missing = custom_models.check_requirements(path)
         if present or missing:
-            status("Required packages: " + ", ".join(
-                [f"{name} - found" for name in present]
-                + [f"{name} - MISSING" for name in missing]))
+            found = [f"{name} - found" for name in present]
+            found.extend(f"{name} - MISSING" for name in missing)
+            status("Required packages: " + ", ".join(found))
         else:
             status("Required packages: none declared in the file "
                    "(REQUIRES = [...]), so they show up on import.")
@@ -165,10 +165,10 @@ def describe(spec: dict, kind: str, camera: str = "", task: str = "",
         if impl.class_names:
             lines.append(f"Classes: {', '.join(impl.class_names)}")
         if kind == custom_models.CLASSIFIER:
-            lines.append(f"Reads {impl.input}, decides per {impl.level}"
-                         + (f" (crops of {impl.crop_size} px)"
-                            if impl.input == custom_models.INPUT_CROPS
-                            else ""))
+            crops = (f" (crops of {impl.crop_size} px)"
+                     if impl.input == custom_models.INPUT_CROPS else "")
+            lines.append(
+                f"Reads {impl.input}, decides per {impl.level}{crops}")
         elif kind == custom_models.TRACKER:
             lines.append("Called frame by frame (update)" if impl.online
                          else "Called once with the whole flight (run)")
@@ -600,11 +600,11 @@ def download_samples(parent) -> list:
     written = custom_models.copy_samples(folder)
     names = custom_models.sample_files()
     skipped = len(names) - len(written)
+    kept = (f"\n\n{skipped} already existed there and were left as they are."
+            if skipped else "")
     QMessageBox.information(
         parent, "Sample implementations",
-        f"{len(written)} sample file(s) written to\n{folder}"
-        + (f"\n\n{skipped} already existed there and were left as they are."
-           if skipped else "")
-        + "\n\nEach file explains the interface at its top. Copy one, "
-          "adapt it and select it with \"Use a custom implementation\".")
+        f"{len(written)} sample file(s) written to\n{folder}{kept}"
+        "\n\nEach file explains the interface at its top. Copy one, "
+        "adapt it and select it with \"Use a custom implementation\".")
     return written

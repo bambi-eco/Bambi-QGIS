@@ -292,6 +292,7 @@ class BambiLabelMappingDialog(QDialog):
         path = (self.spec.get("path") or "").strip()
         if not confirm_trust(self, path):
             return
+
         def work(status):
             impl = custom_models.open_implementation(
                 self.spec, custom_models.CLASSIFIER,

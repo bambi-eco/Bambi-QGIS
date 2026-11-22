@@ -299,9 +299,9 @@ def make_pose(meta: dict, correction: Optional[dict] = None,
     """
     meta = meta or {}
     correction = correction or {}
-    location = tuple(float(v) for v in
-                     (list(meta.get("location") or [0.0, 0.0, 0.0])
-                      + [0.0, 0.0, 0.0])[:3])
+    padded = list(meta.get("location") or [0.0, 0.0, 0.0])
+    padded.extend([0.0, 0.0, 0.0])
+    location = tuple(float(v) for v in padded[:3])
     rotation = tuple(float(v) for v in (meta.get("rotation") or [0, 0, 0]))
     fovy = meta.get("fovy", 50.0)
     if isinstance(fovy, (list, tuple)):
@@ -376,8 +376,7 @@ class Context:
 
 def is_custom(spec: Optional[dict]) -> bool:
     """True when a model spec selects a custom implementation."""
-    return bool(spec) and (spec.get("source") == SOURCE
-                           or spec.get("model") == SOURCE)
+    return bool(spec) and SOURCE in (spec.get("source"), spec.get("model"))
 
 
 def parse_options(text) -> Dict[str, Any]:
@@ -491,13 +490,13 @@ def _candidates(module, kind: str) -> List[type]:
             continue                       # imported, not defined here
         if not all(callable(getattr(obj, m, None)) for m in _REQUIRED[kind]):
             continue
-        if kind == CLASSIFIER and not (
-                callable(getattr(obj, "run", None))
-                or callable(getattr(obj, "run_track", None))):
+        if kind == CLASSIFIER and not any(
+                callable(getattr(obj, name, None))
+                for name in ("run", "run_track")):
             continue
-        if kind == TRACKER and not (
-                callable(getattr(obj, "update", None))
-                or callable(getattr(obj, "run", None))):
+        if kind == TRACKER and not any(
+                callable(getattr(obj, name, None))
+                for name in ("update", "run")):
             continue
         declared = getattr(obj, "BAMBI_KIND", None)
         if declared and declared != kind:
@@ -566,18 +565,18 @@ def load_class(path: str, class_name: str, kind: str) -> type:
         for cls in candidates:
             if cls.__name__ == class_name:
                 return cls
+        hint = (f" (found: {', '.join(c.__name__ for c in candidates)})"
+                if candidates else f" - a {kind} needs the methods "
+                f"{', '.join(_REQUIRED[kind])}")
         raise CustomModelError(
-            f"{base} has no {kind} class called '{class_name}'"
-            + (f" (found: {', '.join(c.__name__ for c in candidates)})"
-               if candidates else f" - a {kind} needs the methods "
-               f"{', '.join(_REQUIRED[kind])}"))
+            f"{base} has no {kind} class called '{class_name}'{hint}")
     if not candidates:
+        entry = " and run or run_track" if kind == CLASSIFIER else ""
+        if kind == TRACKER:
+            entry = " and update (frame by frame) or run (whole flight)"
         raise CustomModelError(
             f"{base} contains no {kind} class. A {kind} needs the methods "
-            f"{', '.join(_REQUIRED[kind])}"
-            + (" and run or run_track" if kind == CLASSIFIER else "")
-            + (" and update (frame by frame) or run (whole flight)"
-               if kind == TRACKER else "") + ".")
+            f"{', '.join(_REQUIRED[kind])}{entry}.")
     if len(candidates) > 1:
         raise CustomModelError(
             f"{base} contains several {kind} classes "
