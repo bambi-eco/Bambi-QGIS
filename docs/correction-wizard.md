@@ -8,6 +8,20 @@ The Correction Calibration Wizard helps you find and store the positional and ro
 >
 > **Headings and the map's north**: frames extracted with *Turn headings from true north to the map's north* (the default) already have the grid convergence taken from their headings; the rotation correction found here then only has to make up for the compass. A *z* rotation calibrated on frames extracted with 9.0 or earlier contains that angle - see [Headings and the map's north](pipeline.md#headings-and-the-maps-north).
 
+## Choosing the mode
+
+The wizard's first view asks how the correction is to be found:
+
+| Mode | How | Use it when |
+|---|---|---|
+| **Corresponding point** | You click the same ground point on two frames; the correction is the one that puts both clicks on the same spot. Steps 1 to 3 below. | The flight shows a feature that can be found twice - a road corner, the edge of a roof. |
+| **Corresponding track positions** | No clicking: the boxes of every animal that stood still should land on one point of the ground. See [Mode: Corresponding track positions](#mode-corresponding-track-positions). | The flight has imported or hand-labelled tracks of animals that did not move. |
+
+Both modes write the same `correction.json`, and **←  Mode** leads back to
+this view from either.
+
+# Mode: Corresponding point
+
 ## Step 1: Select corresponding ground points
 
 Two side-by-side frame views (thermal or RGB) are shown. Load a frame for each side using the type selector and frame index, then **click on the same identifiable ground feature** in both images to place a corresponding point for matching.
@@ -59,3 +73,94 @@ See [Correction JSON](pipeline.md#correction-json-optional) for the resulting fi
 ## Camera model (since 9.0.0)
 
 The wizard's light-field preview, ALFS mosaics, the GeoTIFF / orthomosaic export, the 3D Flight Viewer and geo-referencing all turn a pose and its correction factors into a camera in the same way (`core/camera_pose.py`): translation corrections along east / north / up in metres, rotation corrections in radians subtracted once from the pose angles, heading about world up. A correction that aligns the preview therefore aligns the geo-referenced detections and tracks as well. Before 9.0.0 the renderers used their own variant (translation turned with the heading, x rotation with the opposite sign, tilted frames mis-oriented), so values tuned by eye in an older preview may need re-checking - the [3D Flight Viewer](tools.md#3d-flight-viewer)'s Corrections tab shows the effect live.
+
+# Mode: Corresponding track positions
+
+The second mode of the wizard - chosen on its first view - finds the
+correction without any clicking, from **animals that stood still**.
+
+**The idea.** An animal that stands still while the drone passes is one point
+on the ground. Each of its boxes, sent from its frame's camera onto the
+terrain model, should land on that point. With a camera recorded a little too
+high, or turned a little, the boxes of one animal land apart - in a line along
+the flight. The correction that brings the boxes of every such animal together
+is the flight's correction.
+
+**Which tracks.** Only tracks that were made *in the picture* can be used:
+
+- imported tracks (TRex tracklets, a [custom importer](custom-implementations.md#importer)),
+- animals labelled by hand, including the labels of the BAMBI dataset's
+  example flights.
+
+The tracks of the built-in and the other geo-referenced trackers cannot be
+used. Those trackers put boxes together that the *present* correction placed
+near each other, so their tracks agree with it by construction - the wizard
+says so when it leaves them out. Interpolated boxes and boxes on duplicated
+(frozen) thermal frames are left out too, and a track needs at least three
+boxes.
+
+## 1. Tick the animals that stood still
+
+The table lists every usable track with its species, where it came from, its
+boxes and frames, and **Spread now** - how far its boxes land from their
+common middle with the correction as it is (RMS, metres). Selecting a row
+draws those landing points on the right, joined in frame order: an animal
+that stood still is a small knot, one that walked is a line.
+
+**An animal that moved must be unticked.** Its boxes do not belong in one
+place, and it pulls the correction towards whatever makes its walk look
+shorter. You know your animals better than the wizard does; it helps in the
+second step.
+
+## 2. Find the correction
+
+| Setting | |
+|---|---|
+| **Find** | Which factors may change. **Height (z)** and **Heading (yaw)** are ticked: an animal standing still tells both plainly. **Pitch** and **Roll** show only where the flight turns - on one straight leg a tilt looks like a shift - so tick them for flights with several legs. **Shift x / y** cannot be told at all (every box moves with the flight) and are there for completeness. |
+| **For** | *The whole flight* finds the default correction. *A frame range* finds a correction of its own for those frames, from the boxes on them only - for a compass that drifts or a height that changes along the flight. |
+
+**Find from the tracks** runs a least-squares fit on how far the boxes of each
+ticked animal land from their common middle, starting from the correction on
+file. Afterwards:
+
+- the result line says what was found and how far apart the boxes landed
+  before and after (e.g. *z +4.25 m, yaw +1.90° - they landed 2.10 m apart,
+  now 0.35 m*);
+- **Spread found** and **Drift found** are filled in for every track - also
+  the unticked ones, so you can see how an animal you left out fits;
+- tracks whose boxes stay spread out where the others' come together are
+  marked **moved?** in red. **Untick suspected movers** unticks them; then
+  find again. It is a pointer, not a verdict: look at the plot.
+- a ticked factor these tracks cannot tell is named and left as it was;
+- a factor that ran into the limit of the search (150 m, 20°) is called out -
+  then the poses, the DEM or the tracks are not what they seem, and the
+  result should not be saved.
+
+A few animals spread over the flight are enough; more make it steadier. With
+a single animal the fit still runs, but nothing can then tell a walk from a
+wrong camera.
+
+## 3. Refine by ALFS sharpness (optional)
+
+The fit can only be as good as the boxes were drawn. **Refine by ALFS
+sharpness** reads the pictures instead: around each ticked animal (the eight
+with the most boxes) its frames are laid over each other on the terrain - an
+[ALFS](pipeline.md) integral of a patch of ground a few metres wide - and the
+correction is searched that makes those integrals sharpest, starting from what
+was found. It takes a few minutes and can be stopped; the same search as
+*Auto-refine* in the 3D Flight Viewer, aimed at the animals.
+
+An animal that moved is blurred whatever the correction, so the rule of step 1
+holds here even more. If no sharper integral is found, the correction stays as
+it was.
+
+**←  Mode** leads back to the first view at any time; nothing is written
+before *Save*.
+
+## 4. Save
+
+**Save to correction.json** writes what was found into the flight's correction
+file - as the default correction or as the frame range - and keeps a backup of
+the file as it was. The BAMBI panel takes the new values, and results that
+were computed with the old correction (geo-referencing, field of view,
+tracking, ...) are marked out of date, so re-run them.

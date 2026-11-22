@@ -2,7 +2,15 @@
 """
 BAMBI Correction Wizard
 =======================
-Three-step dialog for computing and storing camera correction factors.
+Dialog for computing and storing camera correction factors. Its first view
+asks how the correction is to be found:
+
+* **Corresponding point** - the steps below: the user clicks the same
+  ground point on two frames.
+* **Corresponding track positions** - from animals that stood still: the
+  boxes of each such animal should land on one point of the ground
+  (``bambi_track_correction_wizard.TrackCorrectionPage``,
+  ``core.track_correction``).
 
 Step 1 - Point Selection
     Side-by-side frame views; the user places one corresponding ground point
@@ -54,6 +62,11 @@ from qgis.PyQt.QtGui import (
     QBrush, QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath,
     QPen, QPixmap,
 )
+
+#: The pages of the wizard's stack. The two steps of "Corresponding point"
+#: keep the indices they always had.
+PAGE_POINTS, PAGE_CALIBRATE, PAGE_MODE, PAGE_TRACKS = range(4)
+MODE_POINT, MODE_TRACKS = "point", "tracks"
 
 # Angle wrapping and circle-intersection helpers moved to
 # core.correction_solver; re-exported under their old names.
@@ -1398,6 +1411,19 @@ class BambiCorrectionWizard(ClosesOnce, QDialog):
         self._page2 = self._build_page2()
         self._stack.addWidget(self._page1)
         self._stack.addWidget(self._page2)
+        # After the two steps of "Corresponding point", whose indices the
+        # rest of the wizard goes by: the view that is shown first, and
+        # the other mode.
+        self._mode_page = self._build_mode_page()
+        self._stack.addWidget(self._mode_page)
+        from .bambi_track_correction_wizard import TrackCorrectionPage
+        self._track_page = TrackCorrectionPage(self._config, self)
+        self._track_page.correctionFileSaved.connect(
+            self.correctionFileSaved.emit)
+        self._track_page.backRequested.connect(
+            lambda: self._goto(PAGE_MODE))
+        self._track_page.closeRequested.connect(self.reject)
+        self._stack.addWidget(self._track_page)
 
         # Dialog-level shortcuts - active whenever the dialog has focus,
         # regardless of which child widget was last clicked.
@@ -1411,20 +1437,80 @@ class BambiCorrectionWizard(ClosesOnce, QDialog):
         sc_l = QShortcut(QKeySequence("L"), self)
         sc_l.activated.connect(self._on_shortcut_l)
 
-        self._goto(0)
+        self._goto(PAGE_MODE)
+
+    # ---- Mode -------------------------------------------------------------
+
+    def _build_mode_page(self) -> QWidget:
+        """The first view: how is the correction to be found?"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addStretch(1)
+        question = QLabel("How do you want to find the correction?")
+        question.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(question)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self._mode_buttons = {}
+        for mode, title, text, slot in (
+                (MODE_POINT, "Corresponding point",
+                 "Click the same ground point - a road corner, the edge "
+                 "of a roof - on two frames. The correction is the one "
+                 "that puts both clicks on the same spot. Works on any "
+                 "flight with a feature that can be found twice.",
+                 self.choose_point_mode),
+                (MODE_TRACKS, "Corresponding track positions",
+                 "No clicking: animals that stood still. The boxes of "
+                 "each such animal should land on one point of the "
+                 "ground; the correction is the one that brings them "
+                 "together, optionally refined by the sharpness of ALFS "
+                 "integrals. Needs imported or hand-labelled tracks, and "
+                 "animals that moved have to be unticked.",
+                 self.choose_track_mode)):
+            box = QGroupBox(title)
+            box.setFixedWidth(360)
+            box_layout = QVBoxLayout(box)
+            label = QLabel(text)
+            label.setWordWrap(True)
+            box_layout.addWidget(label, 1)
+            button = QPushButton(f"{title}  →")
+            button.clicked.connect(slot)
+            box_layout.addWidget(button)
+            self._mode_buttons[mode] = button
+            row.addWidget(box)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(2)
+        return page
+
+    def choose_point_mode(self) -> None:
+        """Mode "Corresponding point": the two steps with the clicks."""
+        self._goto(PAGE_POINTS)
+
+    def choose_track_mode(self) -> None:
+        """Mode "Corresponding track positions"."""
+        self._track_page.activate()
+        self._goto(PAGE_TRACKS)
+
+    def mode(self) -> str:
+        """The mode that is on screen, or ``""`` on the first view."""
+        index = self._stack.currentIndex()
+        if index == PAGE_TRACKS:
+            return MODE_TRACKS
+        return MODE_POINT if index in (PAGE_POINTS, PAGE_CALIBRATE) else ""
 
     # ---- Keyboard shortcut dispatchers ------------------------------------
 
     def _on_shortcut_r(self) -> None:
-        if self._stack.currentIndex() == 0:
+        if self._stack.currentIndex() == PAGE_POINTS:
             self._ref_mode_btn.toggle()
-        else:
+        elif self._stack.currentIndex() == PAGE_CALIBRATE:
             self._show_geopoint_chk.toggle()
 
     def _on_shortcut_m(self) -> None:
-        if self._stack.currentIndex() == 0:
+        if self._stack.currentIndex() == PAGE_POINTS:
             self._p1_magnifier_chk.toggle()
-        else:
+        elif self._stack.currentIndex() == PAGE_CALIBRATE:
             self._magnifier_chk.toggle()
 
     def _on_shortcut_l(self) -> None:
@@ -1491,6 +1577,10 @@ class BambiCorrectionWizard(ClosesOnce, QDialog):
         layout.addWidget(info)
 
         nav = QHBoxLayout()
+        mode_btn = QPushButton("←  Mode")
+        mode_btn.setToolTip("Back to choosing how the correction is found.")
+        mode_btn.clicked.connect(lambda: self._goto(PAGE_MODE))
+        nav.addWidget(mode_btn)
         nav.addStretch()
         self._p1_next_btn = QPushButton("Next: Calibration  →")
         self._p1_next_btn.setEnabled(False)
@@ -1866,9 +1956,27 @@ class BambiCorrectionWizard(ClosesOnce, QDialog):
         self._raw_texture_data = raw_texture_data
         self._dem_loading_widget.hide()
         self._check_page1_ready()
+        self._hand_terrain_to_track_page()
+
+    def _hand_terrain_to_track_page(self) -> None:
+        """The other mode works on the same terrain model: its triangles
+        (for the ALFS integrals) and its ray caster."""
+        from .core import flight_viewer as fv
+
+        data = self._raw_mesh_data
+        try:
+            dem = fv.DemData(
+                np.asarray(data.vertices, np.float32).reshape(-1, 3),
+                np.asarray(data.indices, np.uint32).reshape(-1, 3),
+                np.zeros((0, 3), np.float32))
+        except Exception as exc:  # noqa: BLE001 - said on that page
+            self._track_page.terrain_failed(str(exc))
+            return
+        self._track_page.set_terrain(dem, self._ray_caster)
 
     def _on_dem_error(self, msg: str) -> None:
         self._dem_loading_widget.hide()
+        self._track_page.terrain_failed(msg)
         QMessageBox.critical(
             self, "DEM Load Error",
             f"Failed to load the DEM:\n{msg}\n\n"
@@ -1936,6 +2044,8 @@ class BambiCorrectionWizard(ClosesOnce, QDialog):
         titles = [
             "Step 1 of 2  -  Select Corresponding Ground Points",
             "Step 2 of 2  -  Calibrate Correction & Light Field Preview",
+            "Correction Wizard  -  Choose the Mode",
+            "Corresponding Track Positions  -  Animals That Stood Still",
         ]
         self._step_label.setText(titles[index])
         self._stack.setCurrentIndex(index)
@@ -2653,6 +2763,9 @@ class BambiCorrectionWizard(ClosesOnce, QDialog):
         timer = getattr(self, "_plot_timer", None)
         if timer is not None:
             timer.stop()
+        page = getattr(self, "_track_page", None)
+        if page is not None:
+            page.shutdown()
         from .gui_utils import let_thread_finish
         for name in ("_dem_worker", "_probe_worker", "_render_worker"):
             # Still running after the wait: left to end by itself, not
