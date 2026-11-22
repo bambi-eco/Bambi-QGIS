@@ -71,11 +71,13 @@ class TrackCorrectionError(RuntimeError):
 @dataclass
 class Track:
     """An animal's boxes: ``points`` are ``(frame, x, y)``, the middle of
-    each box in the pixels of the extracted frame."""
+    each box in the pixels of the extracted frame; ``box_px`` is how large
+    a box usually is (the median of half its diagonal, in pixels)."""
     track_id: int
     points: List[Tuple[int, float, float]]
     species: str = ""
     kind: str = ""
+    box_px: float = 0.0
 
     @property
     def frames(self) -> Tuple[int, int]:
@@ -113,18 +115,22 @@ def tracks_from_rows(rows: Sequence[dict], kinds: Dict[int, str],
     """
     skip = set(skip_frames)
     grouped: Dict[int, Dict[int, Tuple[float, float]]] = {}
+    sizes: Dict[int, List[float]] = {}
     for row in rows:
         if row.get("interpolated") or row["frame"] in skip:
             continue
         centre = ((row["x1"] + row["x2"]) / 2.0, (row["y1"] + row["y2"]) / 2.0)
         grouped.setdefault(int(row["track_id"]), {})[int(row["frame"])] = centre
+        sizes.setdefault(int(row["track_id"]), []).append(0.5 * math.hypot(
+            row["x2"] - row["x1"], row["y2"] - row["y1"]))
     tracks = []
     for track_id in sorted(grouped):
         points = [(frame, x, y)
                   for frame, (x, y) in sorted(grouped[track_id].items())]
         tracks.append(Track(track_id, points,
                             (species or {}).get(track_id, ""),
-                            kinds.get(track_id, "")))
+                            kinds.get(track_id, ""),
+                            float(np.median(sizes[track_id]))))
     return tracks
 
 
@@ -495,25 +501,59 @@ def describe_vector(vector) -> str:
 # The correction from the sharpness of an ALFS integral
 # ---------------------------------------------------------------------------
 
+@dataclass
+class SharpnessWindows:
+    """What the sharpness search renders, one entry per animal:
+    ``windows`` are the frames laid over each other, ``extents`` the
+    patch of ground ``(lower, upper)`` they are laid on, ``regions`` the
+    share of that patch (about its middle) that is the animal itself -
+    where the sharpness is measured - and ``track_ids`` whose it is."""
+    windows: List[List[int]] = field(default_factory=list)
+    extents: List[tuple] = field(default_factory=list)
+    regions: List[float] = field(default_factory=list)
+    track_ids: List[int] = field(default_factory=list)
+
+    def __len__(self) -> int:
+        return len(self.windows)
+
+
+def _box_metres(track: Track, point, projector, correction) -> float:
+    """Half the diagonal of the animal's box on the ground, in metres:
+    what its usual size in pixels is at the middle of the track."""
+    if track.box_px <= 0.0:
+        return 0.0
+    frame, x, y = point
+    pair = projector.ground([(frame, x, y), (frame, x + track.box_px, y)],
+                            correction)
+    if not np.all(np.isfinite(pair[:, :2])):
+        return 0.0
+    return float(np.linalg.norm(pair[1, :2] - pair[0, :2]))
+
+
 def sharpness_windows(tracks: Sequence[Track], projector, correction: dict,
                       frames: Optional[Tuple[int, int]] = None,
-                      per_window: int = 9, margin_m: float = 6.0,
-                      most_windows: int = 8
-                      ) -> Tuple[List[List[int]], List[tuple]]:
+                      per_window: int = 9, margin_m: float = 4.0,
+                      most_windows: int = 8, animal_m: float = 1.5
+                      ) -> SharpnessWindows:
     """What the sharpness search renders: for each animal the frames it is
-    on (at most *per_window*, spread over the track) and the patch of
-    ground around where it stands, *margin_m* to every side.
+    on (at most *per_window*, spread over the track), the patch of ground
+    around where it stands - *margin_m* beyond the animal to every side -
+    and how much of that patch is the animal.
 
     An integral of those frames over that patch shows the animal sharp
     when the cameras are right, and smeared along the flight when they are
-    not - but only an animal that stood still.
+    not - but only an animal that stood still. The sharpness is measured
+    where the animal is (as AutoCor measures inside its labels): the
+    ground around it is there so that the animal stays in the picture
+    while the search moves the cameras.
 
-    :return: ``(windows, extents)`` - frame lists, and ``(lower, upper)``
-        corners in the plane; the animals with the most boxes first, at
-        most *most_windows* of them
+    :param animal_m: the least an animal is taken to reach from its
+        middle, where its boxes do not say (metres)
+    :return: the animals with the most boxes first, at most
+        *most_windows* of them
     """
     chosen = sorted(tracks, key=lambda track: -len(track.points))
-    windows, extents = [], []
+    found = SharpnessWindows()
     for track in chosen:
         points = track.sample(per_window, frames)
         if len(points) < 2:
@@ -524,9 +564,14 @@ def sharpness_windows(tracks: Sequence[Track], projector, correction: dict,
             continue
         middle = landed[:, :2].mean(axis=0)
         reach = float(np.max(np.linalg.norm(landed[:, :2] - middle, axis=1)))
-        half = margin_m + reach
-        windows.append([frame for frame, _x, _y in points])
-        extents.append((middle - half, middle + half))
-        if len(windows) >= most_windows:
+        # the animal: as far as its boxes land apart now, and its own size
+        animal = reach + max(animal_m, _box_metres(
+            track, points[len(points) // 2], projector, correction))
+        half = animal + margin_m
+        found.windows.append([frame for frame, _x, _y in points])
+        found.extents.append((middle - half, middle + half))
+        found.regions.append(animal / half)
+        found.track_ids.append(track.track_id)
+        if len(found) >= most_windows:
             break
-    return windows, extents
+    return found

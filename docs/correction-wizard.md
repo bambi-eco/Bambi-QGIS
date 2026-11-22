@@ -147,12 +147,46 @@ sharpness** reads the pictures instead: around each ticked animal (the eight
 with the most boxes) its frames are laid over each other on the terrain - an
 [ALFS](pipeline.md) integral of a patch of ground a few metres wide - and the
 correction is searched that makes those integrals sharpest, starting from what
-was found. It takes a few minutes and can be stopped; the same search as
-*Auto-refine* in the 3D Flight Viewer, aimed at the animals.
+was found. It takes a few minutes and can be stopped.
 
-An animal that moved is blurred whatever the correction, so the rule of step 1
-holds here even more. If no sharper integral is found, the correction stays as
-it was.
+The way sharpness is measured follows
+AutoCor, which optimises a correction
+by the sharpness inside the labels of a rendered light field:
+
+- **Where:** in the middle of each patch, where the animal is - its own size
+  plus as far as its boxes land apart. The ground around it is rendered so
+  that the animal stays in the picture while the search moves the cameras,
+  but a stone or a tree beside it does not count.
+- **By which measure** (the first box next to the button):
+
+  | Measure | |
+  |---|---|
+  | **Laplacian variance + acutance** | Fine detail and steep edges together, weighted 1.5 : 1 - AutoCor's measure, and the default |
+  | **Laplacian variance** | Fine detail alone; the measure of *Auto-refine* in the 3D Flight Viewer |
+  | **Acutance (gradients)** | The mean squared gradient; steadier on noisy pictures |
+  | **Brenner gradient** | Differences two pixels apart; forgiving when the integral is still far from sharp |
+
+  Pixels that no frame covered are not taken for edges.
+- **Each animal against its own start.** A stag on cold ground has many times
+  the contrast of a hare in grass. What is searched is how many times sharper
+  each animal becomes, not the raw numbers - otherwise the stag would decide
+  alone.
+- **The animals together** (the second box): a **Huber mean** by default - a
+  mean that one animal far from the others cannot pull along, such as one
+  that moved after all. *Trimmed mean*, *Median* and plain *Mean* are there
+  too.
+
+Afterwards the column **Sharper (x)** says for every animal that was rendered
+how many times sharper it became, and the result line names animals that did
+not sharpen while the others did. An animal that moved is blurred whatever the
+correction, so the rule of step 1 holds here even more: look at those, untick
+them and refine again. If no sharper integral is found, the correction stays
+as it was.
+
+Find from the tracks first: the sharpness search starts from that result and
+looks nearby (steps of half a metre and a quarter of a degree, getting finer).
+From a correction that is far off it can settle on a nearby peak that is not
+the right one.
 
 **←  Mode** leads back to the first view at any time; nothing is written
 before *Save*.

@@ -22,8 +22,9 @@ land apart. The wizard finds the correction that brings them together
    with the correction found, and points at tracks that stay spread out.
 3. **Refine** (optional) - the frames around each ticked animal are laid
    over each other as an ALFS integral, and the correction is searched
-   that makes those integrals sharpest. It reads the pictures instead of
-   the boxes, so it can go beyond how well a box was drawn.
+   that makes those integrals sharpest where the animals are
+   (``core.sharpness_metrics``, after AutoCor). It reads the pictures
+   instead of the boxes, so it can go beyond how well a box was drawn.
 4. **Save** - into ``correction.json`` (with a backup), as the default
    correction or as a frame range.
 """
@@ -44,12 +45,14 @@ from qgis.PyQt.QtWidgets import (
 
 from .core import flight_corrections as fc
 from .core import quiet
+from .core import sharpness_metrics as sm
 from .core import track_correction as tc
 
 COLUMNS = ("", "Track", "Species", "Source", "Boxes", "Frames",
-           "Spread now (m)", "Spread found (m)", "Drift found (m)", "")
+           "Spread now (m)", "Spread found (m)", "Drift found (m)",
+           "Sharper (x)", "")
 (COL_USE, COL_TRACK, COL_SPECIES, COL_SOURCE, COL_BOXES, COL_FRAMES,
- COL_NOW, COL_FOUND, COL_DRIFT, COL_NOTE) = range(len(COLUMNS))
+ COL_NOW, COL_FOUND, COL_DRIFT, COL_SHARPER, COL_NOTE) = range(len(COLUMNS))
 _FLAG = Qt.ItemFlag
 USE_FLAGS = _FLAG.ItemIsEnabled | _FLAG.ItemIsUserCheckable | _FLAG.ItemIsSelectable
 #: What each factor is called next to its tick box.
@@ -238,6 +241,9 @@ class TrackCorrectionPage(QWidget):
         self._tracks: List[tc.Track] = []
         self._now: Dict[int, tc.TrackFit] = {}
         self._found: Dict[int, tc.TrackFit] = {}
+        #: how many times sharper each animal's integral became in the
+        #: last sharpness search
+        self._sharper: Dict[int, float] = {}
         self._solution: Optional[tc.Solution] = None
         #: the correction as it is on file (or in the panel), and the one
         #: with what was found - saved only when the user says so
@@ -330,6 +336,11 @@ class TrackCorrectionPage(QWidget):
         header(COL_DRIFT).setToolTip(
             "How far the animal's last boxes are from its first ones with "
             "the correction found: an animal that walked went somewhere.")
+        header(COL_SHARPER).setToolTip(
+            "After 'Refine by ALFS sharpness': how many times sharper the "
+            "integral of the animal's frames became where the animal is. "
+            "An animal that stays blurred (about 1 or less) while the "
+            "others sharpen probably moved.")
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemSelectionChanged.connect(self._show_selected)
         splitter.addWidget(self.table)
@@ -411,6 +422,35 @@ class TrackCorrectionPage(QWidget):
         self.refine_btn.clicked.connect(self.refine)
         run.addWidget(self.solve_btn)
         run.addWidget(self.refine_btn)
+        run.addWidget(QLabel("by"))
+        self.metric_combo = QComboBox()
+        for key, (label, _measure) in sm.METRICS.items():
+            self.metric_combo.addItem(label, key)
+        self.metric_combo.setToolTip(
+            "How the sharpness of an animal's integral is measured, where "
+            "the animal is.\n"
+            "Laplacian variance + acutance: fine detail and steep edges "
+            "together, weighted 1.5 : 1 (AutoCor's measure).\n"
+            "Laplacian variance: fine detail alone - the measure of the 3D "
+            "Flight Viewer's auto-refine.\n"
+            "Acutance: the mean squared gradient - steady on noisy "
+            "pictures.\n"
+            "Brenner gradient: differences two pixels apart - forgiving "
+            "when the integral is far from sharp.")
+        run.addWidget(self.metric_combo)
+        run.addWidget(QLabel("over the animals as"))
+        self.aggregation_combo = QComboBox()
+        for key, (label, _aggregate) in sm.AGGREGATIONS.items():
+            self.aggregation_combo.addItem(label, key)
+        self.aggregation_combo.setToolTip(
+            "How the animals' gains in sharpness - each against its own "
+            "start - become the one number that is searched.\n"
+            "Huber mean: a mean that an animal far from the others cannot "
+            "pull along - one that moved after all, say.\n"
+            "Trimmed mean: without the best and the worst 15 in a "
+            "hundred.\nMedian: the animal in the middle decides.\n"
+            "Mean: every animal counts alike, the odd one too.")
+        run.addWidget(self.aggregation_combo)
         run.addStretch()
         find_layout.addLayout(run)
         self.result_label = QLabel("Loading the terrain model...")
@@ -512,6 +552,8 @@ class TrackCorrectionPage(QWidget):
                     found.spread_m if found else float("nan")),
                 COL_DRIFT: _NumberItem(
                     found.drift_m if found else float("nan")),
+                COL_SHARPER: _NumberItem(
+                    self._sharper.get(track.track_id, float("nan"))),
                 COL_NOTE: QTableWidgetItem(
                     "moved?" if track.track_id in suspected else ""),
             }
@@ -711,6 +753,7 @@ class TrackCorrectionPage(QWidget):
                    entry: Optional[int]) -> None:
         self._solver = None
         self._solution = solution
+        self._sharper = {}
         self._adopt(tc.with_vector(correction, entry, solution.vector), entry)
         lines = [
             f"<b>{tc.describe_vector(solution.vector)}</b> - found from "
@@ -759,9 +802,9 @@ class TrackCorrectionPage(QWidget):
 
         tracks = self.ticked_tracks()
         correction, entry = self._scoped_correction()
-        windows, extents = tc.sharpness_windows(
+        patches = tc.sharpness_windows(
             tracks, self._projector, correction, self.frames())
-        if not windows:
+        if not len(patches):
             self.result_label.setText(
                 "No ticked track has two boxes that land on the terrain "
                 "model, so there is nothing to lay over each other.")
@@ -776,8 +819,11 @@ class TrackCorrectionPage(QWidget):
             images=images, aspect=self._projector.aspect,
             paths=[os.path.join(folder, image.get("imagefile") or "")
                    for image in images],
-            correction=correction, entry=entry, windows=windows,
-            extents=extents,
+            correction=correction, entry=entry, windows=patches.windows,
+            extents=patches.extents, track_ids=patches.track_ids,
+            scorer=sm.Scorer(self.metric_combo.currentData(),
+                             self.aggregation_combo.currentData(),
+                             patches.regions),
             top=max([float(upper[2])] + heights) + 5.0 + abs(
                 correction["translation"]["z"]) + tc.LIMITS[2],
             bottom=float(lower[2]) - 5.0, dem=self._dem, resolution=384,
@@ -807,8 +853,8 @@ class TrackCorrectionPage(QWidget):
         self._refiner = RefineWorker(job, self)
         self._refiner.progress.connect(self._on_refine_progress)
         self._refiner.finished_search.connect(
-            lambda result, c=job["correction"], e=job["entry"]:
-            self._on_refined(result, c, e))
+            lambda result, c=job["correction"], e=job["entry"],
+            ids=job["track_ids"]: self._on_refined(result, c, e, ids))
         self._refiner.failed.connect(self._on_refine_failed)
         self.refine_btn.setText("Stop")
         self.solve_btn.setEnabled(False)
@@ -820,8 +866,8 @@ class TrackCorrectionPage(QWidget):
 
     def _on_refine_progress(self, state: dict) -> None:
         self.result_label.setText(
-            f"{state['evals']} renders, sharpness {state['score']:,.1f}: "
-            f"{tc.describe_vector(state['vector'])}")
+            f"{state['evals']} renders, {state['score']:.2f} times as "
+            f"sharp: {tc.describe_vector(state['vector'])}")
 
     def _end_refine(self) -> None:
         self._refiner = None
@@ -834,7 +880,7 @@ class TrackCorrectionPage(QWidget):
             "The sharpness search failed: " + message.splitlines()[0])
 
     def _on_refined(self, result: dict, correction: dict,
-                    entry: Optional[int]) -> None:
+                    entry: Optional[int], track_ids=()) -> None:
         self._end_refine()
         gained = result["score"] - result["start_score"]
         if gained <= 0:
@@ -843,13 +889,25 @@ class TrackCorrectionPage(QWidget):
                 f"No sharper integral was found in {result['evals']} "
                 "renders: the correction stays as it was found.")
             return
+        gains = sm.relative(result.get("windows") or [],
+                            result.get("start_windows") or [])
+        self._sharper = {track_id: float(gain) for track_id, gain
+                         in zip(track_ids, gains) if math.isfinite(gain)}
         self._adopt(tc.with_vector(correction, entry, result["vector"]),
                     entry)
         ending = " (stopped)." if result.get("stopped") else "."
-        self.result_label.setText(
-            f"<b>{tc.describe_vector(result['vector'])}</b> - sharpness "
-            f"{result['start_score']:,.1f} to {result['score']:,.1f} in "
-            f"{result['evals']} renders{ending}")
+        lines = [
+            f"<b>{tc.describe_vector(result['vector'])}</b> - the animals "
+            f"are {result['score'] / max(result['start_score'], 1e-9):.2f} "
+            f"times as sharp, after {result['evals']} renders{ending}"]
+        blurred = sorted(track_id for track_id, gain in self._sharper.items()
+                         if gain < 1.0)
+        if blurred and len(blurred) < len(self._sharper):
+            named = ", ".join(str(track_id) for track_id in blurred)
+            lines.append(
+                f"Not sharper where the others are: track {named}. An "
+                "animal that moved stays blurred - look at it.")
+        self.result_label.setText("<br>".join(lines))
 
     # ------------------------------------------------------------------
     # Saving

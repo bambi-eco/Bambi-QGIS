@@ -342,31 +342,51 @@ class TestWindows:
         truth = correction(tz=8.0)
         tracks = seen(flight, truth, ANIMALS)
 
-        windows, extents = tc.sharpness_windows(tracks, flight, truth,
-                                                per_window=5, margin_m=6.0)
+        found = tc.sharpness_windows(tracks, flight, truth, per_window=5,
+                                     margin_m=4.0, animal_m=1.5)
 
-        assert len(windows) == len(tracks)
-        assert all(len(frames) <= 5 for frames in windows)
+        assert len(found) == len(tracks)
+        assert all(len(frames) <= 5 for frames in found.windows)
         by_boxes = sorted(tracks, key=lambda track: -len(track.points))
-        lower, upper = extents[0]
+        assert found.track_ids == [track.track_id for track in by_boxes]
+        lower, upper = found.extents[0]
         place = ANIMALS[by_boxes[0].track_id - 1]
         assert (lower + upper) / 2 == pytest.approx(place, abs=0.01)
-        assert upper - lower == pytest.approx([12.0, 12.0], abs=0.01)
+        # the animal (1.5 m from its middle) and 4 m of ground around it
+        assert upper - lower == pytest.approx([11.0, 11.0], abs=0.01)
+        assert found.regions[0] == pytest.approx(1.5 / 5.5, abs=0.001)
+
+    def test_a_large_box_is_a_large_animal(self, flight):
+        truth = correction(tz=8.0)
+        tracks = seen(flight, truth, ANIMALS[:1])
+        tracks[0].box_px = 40.0          # at 68 m and f = 600 px: 4.5 m
+
+        found = tc.sharpness_windows(tracks, flight, truth)
+
+        lower, upper = found.extents[0]
+        metres = 40.0 * 68.0 / 600.0
+        assert (upper - lower)[0] == pytest.approx(2 * (metres + 4.0),
+                                                   abs=0.05)
+        assert found.regions[0] == pytest.approx(metres / (metres + 4.0),
+                                                 abs=0.005)
 
     def test_the_patch_takes_in_boxes_that_land_apart(self, flight):
         tracks = seen(flight, correction(tz=8.0, rz=0.05), ANIMALS)
 
-        _windows, extents = tc.sharpness_windows(tracks, flight, correction())
+        found = tc.sharpness_windows(tracks, flight, correction())
 
-        assert all((upper - lower)[0] > 12.0 for lower, upper in extents)
+        assert all((upper - lower)[0] > 11.5
+                   for lower, upper in found.extents)
+        # ... and where they land is all "the animal"
+        assert all(region > 1.5 / 5.5 for region in found.regions)
 
     def test_only_so_many_animals_are_rendered(self, flight):
         tracks = seen(flight, correction(), ANIMALS)
 
-        windows, _extents = tc.sharpness_windows(tracks, flight, correction(),
-                                                 most_windows=2)
+        found = tc.sharpness_windows(tracks, flight, correction(),
+                                     most_windows=2)
 
-        assert len(windows) == 2
+        assert len(found) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -400,3 +420,6 @@ def test_tracks_from_the_stores_rows():
     assert tracks[0].points == [(0, 5.0, 5.0), (2, 15.0, 20.0)]
     assert (tracks[0].species, tracks[0].kind) == ("roe deer", "trex")
     assert tracks[0].frames == (0, 2)
+    # half the diagonal of its boxes: 10 x 10 and 10 x 20, the median
+    assert tracks[0].box_px == pytest.approx(
+        (math.hypot(10, 10) + math.hypot(10, 20)) / 4.0)

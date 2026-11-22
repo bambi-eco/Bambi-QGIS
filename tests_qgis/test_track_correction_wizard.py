@@ -20,10 +20,11 @@ from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import QMessageBox
 
 from bambi_wildlife_detection.bambi_track_correction_wizard import (
-    COL_DRIFT, COL_FOUND, COL_NOTE, COL_NOW, COL_USE, GroundPlot,
-    TrackCorrectionPage)
+    COL_DRIFT, COL_FOUND, COL_NOTE, COL_NOW, COL_SHARPER, COL_USE,
+    GroundPlot, TrackCorrectionPage)
 from bambi_wildlife_detection.core import (
-    flight_corrections as fc, track_correction as tc)
+    flight_corrections as fc, sharpness_metrics as sm,
+    track_correction as tc)
 from tests.test_track_correction import (
     ANIMALS, FlatProjector, correction, recorded_poses, seen)
 
@@ -283,12 +284,16 @@ class _Refiner:
 
     def run(self):
         vector = fc.to_vector(TRUTH["translation"], TRUTH["rotation"])
-        self.progress.emit(dict(vector=vector, score=40.0, evals=3))
+        count = len(self.job["windows"])
+        after = [30.0] * count
+        after[-1] = 8.0                  # one animal stays blurred
+        self.progress.emit(dict(vector=vector, score=1.4, evals=3))
         self.finished_search.emit(dict(
-            vector=vector, score=self.better, start_score=20.0, evals=9,
-            entry=self.job["entry"], stopped=False))
+            vector=vector, score=self.better, start_score=1.0, evals=9,
+            entry=self.job["entry"], stopped=False,
+            start_windows=[10.0] * count, windows=after))
 
-    better = 55.0
+    better = 2.75
 
 
 @pytest.fixture
@@ -296,7 +301,7 @@ def refiner(wizard, monkeypatch):
     from bambi_wildlife_detection.viewer3d import corrections_panel
 
     monkeypatch.setattr(corrections_panel, "RefineWorker", _Refiner)
-    monkeypatch.setattr(_Refiner, "better", 55.0)
+    monkeypatch.setattr(_Refiner, "better", 2.75)
     wizard._dem = _Dem()
     wizard._projector.images = [{"imagefile": f"f{i}.jpg",
                                  "location": [0, 0, 60.0]}
@@ -313,6 +318,14 @@ def test_the_search_looks_at_the_ground_around_each_ticked_animal(
 
     assert len(job["windows"]) == 4
     assert len(job["extents"]) == 4
+    assert len(job["track_ids"]) == 4 and 3 not in job["track_ids"]
+    # the sharpness is measured where the animal is, by AutoCor's measure,
+    # the animals combined by a mean one of them cannot pull along
+    scorer = job["scorer"]
+    assert len(scorer.regions) == 4
+    assert all(0.0 < region < 1.0 for region in scorer.regions)
+    assert scorer.metric is sm.combined
+    assert scorer.aggregate is sm.huber_mean
     assert job["active"] == wizard.active()
     assert job["entry"] is None
     assert job["paths"][0].endswith(os.path.join("frames_t", "f0.jpg"))
@@ -327,8 +340,14 @@ def test_a_sharper_integral_becomes_the_proposal(wizard, refiner):
 
     found = tc.vector_of(wizard.proposal(), None)
     assert found[2] == pytest.approx(8.0)
-    assert "sharpness 20.0 to 55.0" in wizard.result_label.text()
+    assert "2.75 times as sharp" in wizard.result_label.text()
     assert wizard.refine_btn.text() == "Refine by ALFS sharpness"
+    # each animal against its own start; the one that stayed blurred is
+    # named
+    ids = _Refiner.last.job["track_ids"]
+    assert float(cell(wizard, ids[0], COL_SHARPER).text()) == 3.0
+    assert float(cell(wizard, ids[-1], COL_SHARPER).text()) == 0.8
+    assert f"track {ids[-1]}" in wizard.result_label.text()
     assert wizard.save_btn.isEnabled()
     assert float(cell(wizard, 1, COL_FOUND).text()) < 0.05
 
@@ -338,7 +357,7 @@ def test_no_sharper_integral_leaves_what_was_found(wizard, refiner,
     untick(wizard, 3)
     wizard.find()
     before = wizard.proposal()
-    monkeypatch.setattr(_Refiner, "better", 20.0)
+    monkeypatch.setattr(_Refiner, "better", 1.0)
 
     wizard.refine()
 
@@ -524,3 +543,28 @@ def test_the_shortcuts_of_the_points_mode_do_nothing_elsewhere(whole):
 def test_there_is_one_wizard_and_one_way_into_it(dock):
     assert hasattr(dock, "open_correction_wizard")
     assert not hasattr(dock, "open_track_correction_wizard")
+
+
+def test_the_measure_and_the_mean_can_be_chosen(wizard, refiner):
+    untick(wizard, 3)
+    wizard.metric_combo.setCurrentIndex(
+        wizard.metric_combo.findData("brenner"))
+    wizard.aggregation_combo.setCurrentIndex(
+        wizard.aggregation_combo.findData("median"))
+
+    scorer = wizard.sharpness_job()["scorer"]
+
+    assert scorer.metric is sm.brenner
+    assert scorer.aggregate is sm.AGGREGATIONS["median"][1]
+    assert [wizard.metric_combo.itemData(i)
+            for i in range(wizard.metric_combo.count())] == list(sm.METRICS)
+
+
+def test_finding_again_forgets_the_old_sharpness(wizard, refiner):
+    untick(wizard, 3)
+    wizard.refine()
+    assert cell(wizard, 1, COL_SHARPER).text() != ""
+
+    wizard.find()
+
+    assert cell(wizard, 1, COL_SHARPER).text() == ""

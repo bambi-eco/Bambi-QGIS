@@ -97,11 +97,21 @@ class RefineWorker(QtCore.QThread):
                 from alfspy.core.rendering import TextureData
                 mask = TextureData(to_rgba_f4(mimg))
 
+        # How an integral is scored, and several of them together: the
+        # variance of the Laplacian over all of it, averaged - unless the
+        # job brings a scorer of its own (core.sharpness_metrics.Scorer:
+        # the Correction Wizard scores the animals' regions, each against
+        # its own start).
+        scorer = job.get("scorer")
+        latest = {}
+
         def objective(x):
             t, r = fc.from_vector(x)
             corr = fc.set_entry(base, entry, t, r)
             scores = []
-            for frames, renderer in zip(job["windows"], renderers):
+            per_window = [float("nan")] * len(job["windows"])
+            for number, (frames, renderer) in enumerate(
+                    zip(job["windows"], renderers)):
                 shots = []
                 for i in frames:
                     if i not in pixels:
@@ -115,14 +125,21 @@ class RefineWorker(QtCore.QThread):
                     continue
                 res = renderer.render_integral_raw(shots, release_shots=True,
                                                    mask=mask)
-                s = fc.sharpness(fv.integral_to_rgba(res.accum, res.coverage, 2))
+                rgba = fv.integral_to_rgba(res.accum, res.coverage, 2)
+                s = fc.sharpness(rgba) if scorer is None else \
+                    scorer.window_score(number, rgba)
+                per_window[number] = float(s)
                 if np.isfinite(s):
                     scores.append(s)
+            latest["windows"] = per_window
+            if scorer is not None:
+                return -scorer(per_window)
             return -float(np.mean(scores)) if scores else 0.0
 
         t0, r0 = fc.get_entry(base, entry)
         x0 = fc.to_vector(t0, r0)
         start = objective(x0)
+        start_windows = list(latest.get("windows") or [])
 
         def report(x, value, evals):
             self.progress.emit(dict(vector=x, score=-value, evals=evals))
@@ -131,8 +148,11 @@ class RefineWorker(QtCore.QThread):
             objective, x0, job["steps"], active=job["active"],
             max_evals=job["max_evals"], callback=report,
             should_stop=lambda: self._stop)
+        objective(x)                     # the windows' scores at the best
         return dict(vector=x, score=-best, start_score=-start, evals=evals,
-                    entry=entry, stopped=self._stop)
+                    entry=entry, stopped=self._stop,
+                    start_windows=start_windows,
+                    windows=list(latest.get("windows") or []))
 
 
 class CorrectionsPanel(QtWidgets.QWidget):
