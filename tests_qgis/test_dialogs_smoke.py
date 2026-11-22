@@ -110,6 +110,9 @@ class TestDialogsConstruct:
         assert dlg.tiling_widget.isVisibleTo(dlg)
         assert not dlg.frames_scope_widget.isVisibleTo(dlg)
         assert not dlg.georef_btn.isVisibleTo(dlg)
+        # choosing a source reloads only a folder that was loaded before
+        dlg.load()
+        assert dlg._preview_worker is not None
         if dlg._preview_worker is not None:
             dlg._preview_worker.wait(10000)
         QApplication.processEvents()

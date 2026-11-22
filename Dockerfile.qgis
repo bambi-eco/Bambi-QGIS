@@ -6,10 +6,18 @@
 # service from the unit and integration images and is not part of the normal
 # test loop (it pulls the multi-GB qgis/qgis base).
 #
-# Heavy pipeline dependencies (torch, alfspy, cv2, rasterio, bambi) are
-# imported lazily by the processing code and are NOT needed to construct the
-# widgets, so they are intentionally omitted to keep this image lean.
+# Heavy pipeline dependencies (torch, alfspy, cv2, bambi) are imported lazily
+# by the processing code and are NOT needed to construct the widgets, so they
+# are intentionally omitted to keep this image lean.
 FROM qgis/qgis:release-3_34
+
+# rasterio writes and reads the environment rasters the Environment panel
+# tests put on the map. The distribution's package, not the PyPI wheel: it is
+# built against the same libgdal and numpy as the QGIS in this image, where a
+# current wheel would pull a newer numpy over the one QGIS is compiled for.
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends python3-rasterio && \
+    rm -rf /var/lib/apt/lists/*
 
 # Keep bytecode out of the bind-mounted source tree, so a run on the host
 # cannot leave .pyc files this container then reuses with host paths baked in
@@ -21,8 +29,10 @@ ENV PYTHONPYCACHEPREFIX=/tmp/pycache
 # survey-area reader; users get it with bambi_detection, same pin) are added.
 # --break-system-packages is required on the newer (PEP 668) base; the
 # fallback covers older bases where the flag is unknown.
-RUN pip3 install --no-cache-dir --break-system-packages pytest pytest-cov requests shapely==2.0.7 \
-    || pip3 install --no-cache-dir pytest pytest-cov requests shapely==2.0.7
+# pyrr (pure Python) is the quaternion maths of the camera-pose convention
+# tests.
+RUN pip3 install --no-cache-dir --break-system-packages pytest pytest-cov requests shapely==2.0.7 pyrr \
+    || pip3 install --no-cache-dir pytest pytest-cov requests shapely==2.0.7 pyrr
 
 # Offscreen Qt platform: no X server needed.
 ENV QT_QPA_PLATFORM=offscreen

@@ -19,19 +19,59 @@ def install_qgis_stubs():
         pass
 
     class _BoundSignal:
-        """No-op stand-in for a connected/bound Qt signal."""
+        """A signal of one object: ``emit`` calls what was connected, at
+        once and in the order of connecting (a direct connection)."""
 
-        def connect(self, *args, **kwargs):
-            pass
+        def __init__(self):
+            self._slots = []
 
-        def disconnect(self, *args, **kwargs):
-            pass
+        def connect(self, slot=None, *args, **kwargs):
+            if callable(slot):
+                self._slots.append(slot)
+
+        def disconnect(self, slot=None, *args, **kwargs):
+            if slot is None:
+                self._slots.clear()
+            elif slot in self._slots:
+                self._slots.remove(slot)
 
         def emit(self, *args, **kwargs):
-            pass
+            for slot in list(self._slots):
+                slot(*args)
+
+    class _Signal:
+        """Class-level ``pyqtSignal``: like Qt's, it is bound per object, so
+        what is connected to one worker does not hear another. A non-data
+        descriptor - assigning to the instance attribute (a SignalRecorder)
+        still shadows it."""
+
+        def __init__(self):
+            self._name = None
+            self._unbound = _BoundSignal()
+
+        def __set_name__(self, owner, name):
+            self._name = name
+
+        def __get__(self, obj, objtype=None):
+            if obj is None or self._name is None:
+                return self._unbound
+            try:
+                return obj.__dict__.setdefault(self._name, _BoundSignal())
+            except AttributeError:      # no __dict__ (slots)
+                return self._unbound
+
+        # Used as a plain object (not a class attribute) it is its own signal.
+        def connect(self, *args, **kwargs):
+            self._unbound.connect(*args, **kwargs)
+
+        def disconnect(self, *args, **kwargs):
+            self._unbound.disconnect(*args, **kwargs)
+
+        def emit(self, *args, **kwargs):
+            self._unbound.emit(*args, **kwargs)
 
     def pyqtSignal(*args, **kwargs):  # noqa: N802 - mimics PyQt naming
-        return _BoundSignal()
+        return _Signal()
 
     def pyqtSlot(*args, **kwargs):  # noqa: N802 - mimics PyQt naming
         def decorator(func):
