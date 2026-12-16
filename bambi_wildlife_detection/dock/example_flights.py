@@ -266,6 +266,7 @@ class ExampleFlightsMixin:
         from ..core.config_schema import save_config_entries
 
         # what the form shows stays with the flight it belongs to
+        self._leave_flight_draft()
         self.save_config_to_project()
         listed = self._flights()
         names, indices = [], []

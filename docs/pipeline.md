@@ -44,15 +44,18 @@ In photo mode, GPS positions are matched to images via timestamps in the AirData
 
 ### Common inputs (both modes)
 
+Name, target folder and target CRS are in the **Flight** box at the top of the
+Input tab - the first things to set for a new flight.
+
 | Input         | Format            | Description |
 |---------------|-------------------|-------------|
+| Flight name   | text (required)   | Name of the flight: titles its layer group and identifies it in the survey tools |
+| Target folder | folder path       | Output directory for all generated files |
+| Target CRS    | EPSG code         | UTM-based CRS for the output (e.g. `EPSG:32633` for UTM Zone 33N). The **Auto** button derives a suitable UTM zone from the flight data |
 | AirData CSV   | `.csv`            | Flight log exported from AirData (GPS positions, altitude, timestamps) |
 | Calibration   | `.json`           | Camera intrinsic parameters for undistortion; can be created with the [Camera Calibration Wizard](camera-calibration.md) |
 | Correction    | `.json`           | Positional/rotational corrections; can be found interactively with the [Correction Wizard](correction-wizard.md) |
 | DEM           | `.gltf` / `.glb`  | Digital Elevation Model + metadata JSON. Provide manually, convert a GeoTIFF, download automatically (Austria), or generate a flat surface mesh; see [DEM Import & Conversion](dem.md) |
-| Target CRS    | EPSG code         | UTM-based CRS for the output (e.g. `EPSG:32633` for UTM Zone 33N). The **Auto** button derives a suitable UTM zone from the flight data |
-| Flight name   | text (required)   | Name of the flight: titles its layer group and identifies it in the survey tools |
-| Target folder | folder path       | Output directory for all generated files |
 
 ## Configuration
 
@@ -1236,8 +1239,8 @@ target_folder/
 │   └── ...
 ```
 
-The text outputs below are still produced, and can be switched off under
-**Output Configuration** once nothing of yours reads them:
+The text outputs below are still produced, and can be switched off in the
+**Flight** box of the Input tab once nothing of yours reads them:
 
 ```
 target_folder/

@@ -14,7 +14,8 @@ import os
 from typing import Optional, List
 
 from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox, QInputDialog
+from qgis.PyQt.QtWidgets import (
+    QFileDialog, QInputDialog, QMessageBox, QWidget)
 from qgis.core import QgsProject
 
 from ..gui_utils import PLUGIN_SCOPE
@@ -22,6 +23,99 @@ from ..gui_utils import PLUGIN_SCOPE
 
 class FlightsMixin:
     """Mixed into :class:`BambiDockWidget`."""
+
+    #: While a name is typed in for a new flight and another flight is
+    #: active: what that flight has in the fields the new one is entered in,
+    #: by widget name. ``None`` otherwise.
+    _flight_draft: Optional[dict] = None
+    _draft_disabled = ()
+
+    # ------------------------------------------------------------------
+    # A new flight, before it is added
+    # ------------------------------------------------------------------
+    def _on_flight_name_typed(self, text: str):
+        """A name in the Name field means a new flight is being entered.
+
+        Target folder and CRS are then the new flight's, until '+' adds it.
+        The active flight must not follow them - editing its folder moves it
+        there - so its own values are put aside, and what belongs to it
+        cannot be used meanwhile. Clearing the name brings it all back."""
+        typed = bool(text.strip())
+        if typed and self._flight_draft is None:
+            if self._active_flight() is not None and \
+                    not self._step_is_running():
+                self._begin_flight_draft()
+        elif not typed and self._flight_draft is not None:
+            self._leave_flight_draft()
+        self._show_flight_draft()
+        self._mark_flight_name()
+
+    def _on_flight_name_entered(self):
+        """Enter in the Name field: on to the folder, or add the flight."""
+        if self.flight_name_edit.text().strip() and \
+                not self.target_folder_edit.text().strip():
+            self.target_folder_edit.setFocus()
+        else:
+            self.add_flight()
+
+    def _begin_flight_draft(self):
+        self._flight_draft = {
+            "target_folder_edit": self.target_folder_edit.text(),
+            "target_crs_edit": self.target_crs_edit.text()}
+        self._set_target_folder_text("")
+        self.migrate_btn.setVisible(False)
+
+        page = self.flight_group.parentWidget()
+        others = [child for child in page.children()
+                  if isinstance(child, QWidget) and child is not self.flight_group]
+        # 'Auto' reads the recordings, and those are the active flight's
+        others += [self.target_crs_auto_btn, self.legacy_text_outputs_check]
+        # isEnabledTo: what is disabled for a reason of its own stays so
+        self._draft_disabled = [
+            widget for widget in others
+            if widget.isEnabledTo(widget.parentWidget())]
+        for widget in self._draft_disabled:
+            widget.setEnabled(False)
+        for index in range(self.main_tabs.count()):
+            if self.main_tabs.widget(index) is not page:
+                self.main_tabs.setTabEnabled(index, False)
+
+    def _leave_flight_draft(self, restore: bool = True):
+        """Empty the Name field and - unless *restore* is False - show the
+        active flight's folder and CRS again."""
+        draft, self._flight_draft = self._flight_draft, None
+        self.flight_name_edit.clear()
+        if draft is None:
+            return
+        if restore:
+            self._set_target_folder_text(draft["target_folder_edit"])
+            self.target_crs_edit.setText(draft["target_crs_edit"])
+        for widget in self._draft_disabled:
+            widget.setEnabled(True)
+        self._draft_disabled = ()
+        for index in range(self.main_tabs.count()):
+            self.main_tabs.setTabEnabled(index, True)
+        self._show_flight_draft()
+        self._refresh_migrate_button()
+
+    def _show_flight_draft(self):
+        """Say what the fields are for while a new flight is entered."""
+        name = self.flight_name_edit.text().strip()
+        text = ""
+        if name:
+            text = (f"New flight '{name}': set its target folder and CRS, "
+                    "then press '+ Add Flight'.")
+            if self._flight_draft is not None:
+                active = (self._active_flight() or {}).get("name", "")
+                text += f" Clear the name to go back to '{active}'."
+        self.flight_draft_label.setText(text)
+        self.flight_draft_label.setVisible(bool(text))
+
+    def _flight_field(self, attr: str) -> str:
+        """The text of a form field as the *active* flight has it, which is
+        not what target folder and CRS show while a new one is entered."""
+        draft = self._flight_draft or {}
+        return draft[attr] if attr in draft else getattr(self, attr).text()
 
     def browse_target_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -34,8 +128,31 @@ class FlightsMixin:
         """The target folder field was given a folder - typed, browsed for
         or filled in from the recordings' folder: the flight list follows,
         and everything that describes the folder is shown again."""
-        if not getattr(self, "_switching_flight", False):
+        if self._flight_draft is not None:
+            self._check_draft_folder()
+            return
+        # With a name typed in, the first flight is added by '+' as well.
+        if not getattr(self, "_switching_flight", False) and (
+                self._flights() or not self.flight_name_edit.text().strip()):
             self._adopt_target_folder(self.target_folder_edit.text().strip())
+        self._show_folder_again()
+
+    def _check_draft_folder(self):
+        """Refuse a folder another flight uses when it is entered, not only
+        when the new flight is added."""
+        from ..core import flights as flights_core
+
+        folder = self.target_folder_edit.text().strip()
+        if not folder:
+            return
+        try:
+            flights_core.validate_folder(folder, self._flights())
+        except flights_core.FlightError as exc:
+            self._set_target_folder_text("")
+            QMessageBox.warning(self, "Flight", str(exc))
+
+    def _show_folder_again(self):
+        """Show again everything that describes the target folder."""
         # What the field holds now - a folder that was declined is gone.
         folder = self.target_folder_edit.text().strip()
         self._check_existing_outputs(folder)
@@ -351,7 +468,8 @@ class FlightsMixin:
         named = bool(flight and (flight.get("name") or "").strip())
         folder = self.target_folder_edit.text().strip() \
             if hasattr(self, "target_folder_edit") else ""
-        missing = bool(folder) and not named
+        missing = bool(folder) and not named \
+            and not self.flight_name_edit.text().strip()
         self.flight_name_edit.setStyleSheet(
             "QLineEdit { border: 1px solid #c0392b; }" if missing else "")
 
@@ -405,6 +523,7 @@ class FlightsMixin:
             self._refresh_flight_combo()
             return
 
+        self._leave_flight_draft()
         self._switching_flight = True
         try:
             self.save_config_to_project()
@@ -421,10 +540,10 @@ class FlightsMixin:
         self._refresh_survey_area()
 
     def add_flight(self):
-        """Add a new flight with the name in the Name field and switch to
-        it. Its target folder is set afterwards, in the target folder field."""
+        """Add a new flight with the name, target folder and CRS entered for
+        it, and switch to it. Without a folder it is added all the same, and
+        waits for the one entered next."""
         from ..core import flights as flights_core
-        from ..core.config_schema import WIDGET_BINDINGS
 
         if self._step_is_running():
             QMessageBox.information(
@@ -468,6 +587,15 @@ class FlightsMixin:
                 self.save_config_to_project()
             self.flight_name_edit.clear()
             self.log(f"Added flight '{updated[0]['name']}'")
+            self._show_folder_again()
+            return
+
+        # While a name is typed in, the fields are the new flight's.
+        drafted = self._flight_draft is not None
+        folder = self.target_folder_edit.text().strip() if drafted else ""
+        crs = self.target_crs_edit.text() if drafted else ""
+        if folder:
+            self._add_flight_in(folder, name, crs)
             return
 
         try:
@@ -489,13 +617,25 @@ class FlightsMixin:
         if copy_configuration is None:
             return
 
+        self._enter_new_flight(updated, "", crs, copy_configuration)
+        how = "copied" if copy_configuration else "default"
+        self.log(f"Added flight '{updated[-1]['name']}' ({how} configuration, "
+                 "inputs cleared) - now set its target folder")
+        self.target_folder_edit.setFocus()
+
+    def _enter_new_flight(self, updated, folder: str, crs: str,
+                          copy_configuration: bool):
+        """Make *updated* the flight list and show its last flight, a new one
+        in *folder* ("" - none yet), with *crs* where one was entered."""
+        from ..core import flights as flights_core
+
+        # the fields are the active flight's again before it is stored
+        self._leave_flight_draft()
         self.save_config_to_project()
-        current = {key: self._config_widget_value(attr, role)
-                   for key, (attr, role) in WIDGET_BINDINGS.items()}
+        current = self._current_config_values()
 
         self._flight_list = updated
         self._active_flight_index = len(updated) - 1
-        self.flight_name_edit.clear()
         self._refresh_flight_combo()
 
         self._switching_flight = True
@@ -504,19 +644,14 @@ class FlightsMixin:
                 flights_core.new_flight_values(
                     current, copy_configuration,
                     defaults=self._pristine_config))
-            self.target_folder_edit.setText("")
+            self.target_folder_edit.setText(folder)
+            if crs.strip():
+                self.target_crs_edit.setText(crs.strip())
         finally:
             self._switching_flight = False
 
-        how = "copied" if copy_configuration else "default"
-        self.log(f"Added flight '{updated[-1]['name']}' ({how} configuration, "
-                 "inputs cleared) - now set its target folder")
         self.save_config_to_project()
-        self._check_existing_outputs("")   # nothing processed yet
-        self._refresh_migrate_button()
-        self.refresh_analytics_species()
-        self._refresh_survey_area()
-        self.target_folder_edit.setFocus()
+        self._show_folder_again()
 
     def browse_and_add_flight(self):
         """Add a flight by its target folder - meant for a folder that has
@@ -546,6 +681,17 @@ class FlightsMixin:
                 self, "Add flight", "Flight name (required):")
             if not ok:
                 return
+            crs = ""
+        else:
+            # entered together with the name, so it is the new flight's
+            crs = self.target_crs_edit.text()
+        self._add_flight_in(folder, name, crs)
+
+    def _add_flight_in(self, folder: str, name: str, crs: str):
+        """Add a flight called *name* in *folder* and switch to it, with the
+        *crs* that was entered for it ("" - none was). A folder that has been
+        processed before brings its own configuration instead."""
+        from ..core import flights as flights_core
 
         try:
             updated = flights_core.add_flight(self._flights(), name, folder)
@@ -567,40 +713,19 @@ class FlightsMixin:
         if existing["is_flight"]:
             if not self._confirm_existing_flight(folder, existing):
                 return
+            self._leave_flight_draft()
             self._adopt_existing_flight(updated, folder, existing["configured"])
-            self.flight_name_edit.clear()
+            self._show_folder_again()
             return
 
         copy_configuration = self._ask_new_flight_configuration()
         if copy_configuration is None:
             return
 
-        from ..core.config_schema import WIDGET_BINDINGS
-
-        self.save_config_to_project()
-        current = {key: self._config_widget_value(attr, role)
-                   for key, (attr, role) in WIDGET_BINDINGS.items()}
-
-        self._flight_list = updated
-        self._active_flight_index = len(updated) - 1
-        self.flight_name_edit.clear()
-        self._refresh_flight_combo()
-
-        self._switching_flight = True
-        try:
-            self._apply_flight_values(
-                flights_core.new_flight_values(
-                    current, copy_configuration,
-                    defaults=self._pristine_config))
-            self.target_folder_edit.setText(folder)
-        finally:
-            self._switching_flight = False
-
+        self._enter_new_flight(updated, folder, crs, copy_configuration)
         how = "copied" if copy_configuration else "default"
         self.log(f"Added flight '{updated[-1]['name']}' → {folder} "
                  f"({how} configuration, inputs cleared)")
-        self.save_config_to_project()
-        self._check_existing_outputs(folder)
 
     def _confirm_existing_flight(self, folder: str, existing: dict,
                                  leaving: str = "") -> bool:
@@ -742,6 +867,7 @@ class FlightsMixin:
         if not self._confirm_remove_flight(flight):
             return
 
+        self._leave_flight_draft()
         index = self._active_flight_index
         name = flights_core.group_name(flight)
         updated = flights_core.remove_flight(self._flights(), index)

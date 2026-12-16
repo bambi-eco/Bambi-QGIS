@@ -304,6 +304,8 @@ class RunPanelMixin:
 
     def set_buttons_enabled(self, enabled: bool):
         """Enable or disable all processing buttons."""
+        # no flight is added while a step runs, so none is entered either
+        self.flight_name_edit.setEnabled(enabled)
         self.extract_btn.setEnabled(enabled)
         self.detect_btn.setEnabled(enabled)
         self.georef_btn.setEnabled(enabled)

@@ -494,6 +494,7 @@ def test_a_project_with_flights_keeps_them(dock, asked, tmp_path):
     dock.flight_name_edit.setText("My own flight")
     dock.target_folder_edit.setText(str(mine))
     dock._on_target_folder_changed()
+    dock.add_flight()
     dock.thermal_video_paths_edit.setText("/data/mine_T.MP4")
 
     dock.examples_btn.click()

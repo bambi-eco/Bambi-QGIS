@@ -50,6 +50,7 @@ class InputTabMixin:
         # A QGIS project can hold several flights; exactly one is active, so
         # everything downstream still reads a single configuration.
         flight_group = QGroupBox("Flight")
+        self.flight_group = flight_group
         flight_box = QVBoxLayout(flight_group)
         flight_row = QHBoxLayout()
         flight_row.addWidget(QLabel("Active:"))
@@ -76,28 +77,110 @@ class InputTabMixin:
         flight_row.addWidget(self.flight_remove_btn)
         flight_box.addLayout(flight_row)
 
-        # Every flight has a name the user gave it (9.0.0). A new flight
-        # is added by name; its target folder is chosen below afterwards.
-        name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("Name:"))
+        # A new flight, from top to bottom: its name (every flight has one the
+        # user gave it, 9.0.0), its target folder, its CRS - and then the
+        # button that adds it. Without a name typed in, folder and CRS are
+        # those of the active flight (see FlightsMixin._on_flight_name_typed).
+        output_layout = QFormLayout()
+
         self.flight_name_edit = QLineEdit()
         self.flight_name_edit.setPlaceholderText(
             "Name of a new flight - e.g. area and date")
         self.flight_name_edit.setToolTip(
-            "Type the name of a new flight and press + (or Enter) to add it. "
+            "Type the name of a new flight, choose its target folder and "
+            "CRS below, and press '+ Add Flight'. Until then nothing is "
+            "changed; clear the name to go back to the active flight.\n\n"
             "Every flight needs a name, also a single one: it titles the "
             "flight's layer group in QGIS and identifies the flight in the "
             "survey tools. Names are unique within the project.")
-        self.flight_name_edit.returnPressed.connect(self.add_flight)
-        name_row.addWidget(self.flight_name_edit, 1)
+        self.flight_name_edit.returnPressed.connect(self._on_flight_name_entered)
+        self.flight_name_edit.textChanged.connect(self._on_flight_name_typed)
+        output_layout.addRow("Name:", self.flight_name_edit)
 
-        self.flight_add_btn = QPushButton("+")
-        self.flight_add_btn.setFixedWidth(30)
+        self.target_folder_edit = QLineEdit()
+        self.target_folder_edit.setPlaceholderText("Target folder for all outputs")
+        self.target_folder_edit.editingFinished.connect(self._on_target_folder_changed)
+        self.target_folder_edit.textChanged.connect(
+            lambda _text: self._mark_flight_name())
+        target_browse_btn = QPushButton("Browse...")
+        target_browse_btn.clicked.connect(self.browse_target_folder)
+        # Offered only for folders holding 5.x outputs that have not been
+        # migrated yet; see _refresh_migrate_button.
+        self.migrate_btn = QPushButton("Migrate 5.x…")
+        self.migrate_btn.setToolTip(
+            "Import the outputs of this folder into the 6.0 store.\n"
+            "The existing files are only read, never modified."
+        )
+        self.migrate_btn.clicked.connect(self.migrate_legacy_project)
+        self.migrate_btn.setVisible(False)
+        target_row = QHBoxLayout()
+        target_row.addWidget(self.target_folder_edit)
+        target_row.addWidget(target_browse_btn)
+        target_row.addWidget(self.migrate_btn)
+        output_layout.addRow("Target Folder:", target_row)
+
+        self.target_crs_edit = QLineEdit()
+        self.target_crs_edit.setPlaceholderText("EPSG:32633 (UTM CRS required)")
+        self.target_crs_edit.setText("EPSG:32633")
+        self.target_crs_edit.setToolTip(
+            "Enter a UTM CRS (e.g., EPSG:32632, EPSG:32633).\n"
+            "UTM zones 01-60 for Northern (EPSG:32601-32660) or Southern (EPSG:32701-32760) hemisphere.\n"
+            "Click 'Auto' to detect from DEM metadata or AirData GPS coordinates."
+        )
+        self.target_crs_edit.editingFinished.connect(self._validate_crs_input)
+
+        self.target_crs_auto_btn = QPushButton("Auto")
+        self.target_crs_auto_btn.setToolTip(
+            "Auto-detect CRS from DEM metadata (dem.json) or AirData CSV GPS coordinates"
+        )
+        self.target_crs_auto_btn.setFixedWidth(50)
+        self.target_crs_auto_btn.clicked.connect(self._auto_detect_crs)
+
+        crs_row = QHBoxLayout()
+        crs_row.addWidget(self.target_crs_edit)
+        crs_row.addWidget(self.target_crs_auto_btn)
+        output_layout.addRow("Target CRS:", crs_row)
+
+        crs_info_label = QLabel(
+            "Only UTM CRS is supported (EPSG:32601-32660 N / EPSG:32701-32760 S). "
+            "A metric CRS is required for the subsequent processing."
+        )
+        crs_info_label.setWordWrap(True)
+        crs_info_label.setStyleSheet("color: gray; font-size: 10px;")
+        output_layout.addRow("", crs_info_label)
+
+        # 6.0 writes the GeoPackage store; the text files are kept alongside it
+        # for external scripts only. Nothing in the plugin reads them any more,
+        # so turning this off no longer changes what the plugin can do.
+        self.legacy_text_outputs_check = QCheckBox(
+            "Also write legacy text outputs "
+            "(.txt / .csv; will be removed in future)")
+        self.legacy_text_outputs_check.setChecked(True)
+        self.legacy_text_outputs_check.setToolTip(
+            "6.0 stores detections, geo-referencing, tracks, field of view and "
+            "labels in bambi_{t,w}/*.gpkg, and every step, layer, overlay and "
+            "analytic reads them from there.\n\n"
+            "The 5.x text files are written alongside so external scripts of "
+            "your own keep working. Nothing in the plugin reads them, so "
+            "turning this off costs you nothing but disk writes - and it is "
+            "how you check whether your own scripts still depend on them.\n\n"
+            "They will be removed in a future release."
+        )
+        output_layout.addRow("", self.legacy_text_outputs_check)
+
+        flight_box.addLayout(output_layout)
+
+        self.flight_draft_label = QLabel()
+        self.flight_draft_label.setWordWrap(True)
+        self.flight_draft_label.setVisible(False)
+        flight_box.addWidget(self.flight_draft_label)
+
+        add_row = QHBoxLayout()
+        self.flight_add_btn = QPushButton("+ Add Flight")
         self.flight_add_btn.setToolTip(
-            "Add a new flight with this name. Its target folder is then set "
-            "under 'Target folder' below.")
+            "Add a new flight with the name, target folder and CRS above.")
         self.flight_add_btn.clicked.connect(self.add_flight)
-        name_row.addWidget(self.flight_add_btn)
+        add_row.addWidget(self.flight_add_btn)
 
         self.flight_browse_add_btn = QPushButton("Browse and Add…")
         self.flight_browse_add_btn.setToolTip(
@@ -105,12 +188,13 @@ class InputTabMixin:
             "processed before. It is added back with its stored "
             "configuration and results.")
         self.flight_browse_add_btn.clicked.connect(self.browse_and_add_flight)
-        name_row.addWidget(self.flight_browse_add_btn)
-        flight_box.addLayout(name_row)
+        add_row.addWidget(self.flight_browse_add_btn)
+        flight_box.addLayout(add_row)
 
         flight_info = QLabel(
-            "A flight needs a name and its own output target folder. Add a "
-            "new flight by name with +, then set its target folder below. "
+            "A flight needs a name and its own output target folder. For a "
+            "new flight enter its name, target folder and CRS, then press "
+            "\"+ Add Flight\". "
             "\"Browse and Add\" adds a folder that has already been "
             "processed, with its stored configuration."
         )
@@ -417,83 +501,6 @@ class InputTabMixin:
         common_layout.addRow("Correction:", correction_row)
 
         input_layout.addWidget(common_group)
-
-        # Output configuration
-        output_group = QGroupBox("Output Configuration")
-        output_layout = QFormLayout(output_group)
-
-        self.target_folder_edit = QLineEdit()
-        self.target_folder_edit.setPlaceholderText("Target folder for all outputs")
-        self.target_folder_edit.editingFinished.connect(self._on_target_folder_changed)
-        self.target_folder_edit.textChanged.connect(
-            lambda _text: self._mark_flight_name())
-        target_browse_btn = QPushButton("Browse...")
-        target_browse_btn.clicked.connect(self.browse_target_folder)
-        # Offered only for folders holding 5.x outputs that have not been
-        # migrated yet; see _refresh_migrate_button.
-        self.migrate_btn = QPushButton("Migrate 5.x…")
-        self.migrate_btn.setToolTip(
-            "Import the outputs of this folder into the 6.0 store.\n"
-            "The existing files are only read, never modified."
-        )
-        self.migrate_btn.clicked.connect(self.migrate_legacy_project)
-        self.migrate_btn.setVisible(False)
-        target_row = QHBoxLayout()
-        target_row.addWidget(self.target_folder_edit)
-        target_row.addWidget(target_browse_btn)
-        target_row.addWidget(self.migrate_btn)
-        output_layout.addRow("Target Folder:", target_row)
-
-        # 6.0 writes the GeoPackage store; the text files are kept alongside it
-        # for external scripts only. Nothing in the plugin reads them any more,
-        # so turning this off no longer changes what the plugin can do.
-        self.legacy_text_outputs_check = QCheckBox(
-            "Also write legacy text outputs "
-            "(.txt / .csv; will be removed in future)")
-        self.legacy_text_outputs_check.setChecked(True)
-        self.legacy_text_outputs_check.setToolTip(
-            "6.0 stores detections, geo-referencing, tracks, field of view and "
-            "labels in bambi_{t,w}/*.gpkg, and every step, layer, overlay and "
-            "analytic reads them from there.\n\n"
-            "The 5.x text files are written alongside so external scripts of "
-            "your own keep working. Nothing in the plugin reads them, so "
-            "turning this off costs you nothing but disk writes - and it is "
-            "how you check whether your own scripts still depend on them.\n\n"
-            "They will be removed in a future release."
-        )
-        output_layout.addRow("", self.legacy_text_outputs_check)
-
-        self.target_crs_edit = QLineEdit()
-        self.target_crs_edit.setPlaceholderText("EPSG:32633 (UTM CRS required)")
-        self.target_crs_edit.setText("EPSG:32633")
-        self.target_crs_edit.setToolTip(
-            "Enter a UTM CRS (e.g., EPSG:32632, EPSG:32633).\n"
-            "UTM zones 01-60 for Northern (EPSG:32601-32660) or Southern (EPSG:32701-32760) hemisphere.\n"
-            "Click 'Auto' to detect from DEM metadata or AirData GPS coordinates."
-        )
-        self.target_crs_edit.editingFinished.connect(self._validate_crs_input)
-
-        self.target_crs_auto_btn = QPushButton("Auto")
-        self.target_crs_auto_btn.setToolTip(
-            "Auto-detect CRS from DEM metadata (dem.json) or AirData CSV GPS coordinates"
-        )
-        self.target_crs_auto_btn.setFixedWidth(50)
-        self.target_crs_auto_btn.clicked.connect(self._auto_detect_crs)
-
-        crs_row = QHBoxLayout()
-        crs_row.addWidget(self.target_crs_edit)
-        crs_row.addWidget(self.target_crs_auto_btn)
-        output_layout.addRow("Target CRS:", crs_row)
-
-        crs_info_label = QLabel(
-            "Only UTM CRS is supported (EPSG:32601-32660 N / EPSG:32701-32760 S). "
-            "A metric CRS is required for the subsequent processing."
-        )
-        crs_info_label.setWordWrap(True)
-        crs_info_label.setStyleSheet("color: gray; font-size: 10px;")
-        output_layout.addRow("", crs_info_label)
-
-        input_layout.addWidget(output_group)
 
         # Geo-referencing data with tabs for different input methods
         geo_group = QGroupBox("Geo-referencing Data")

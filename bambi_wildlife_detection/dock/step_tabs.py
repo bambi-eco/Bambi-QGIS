@@ -746,6 +746,14 @@ class StepTabsMixin:
 
     def validate_inputs(self, required_fields: list) -> bool:
         """Validate that required input fields are filled."""
+        if self._flight_draft is not None:
+            QMessageBox.information(
+                self, "Flight",
+                f"'{self.flight_name_edit.text().strip()}' has not been added "
+                "yet. Press '+ Add Flight' on the Input tab first, or clear "
+                "the name to go on with the active flight.")
+            return False
+
         # A target folder typed in without a flight yet: name the flight now
         # (asks for the name), since every result belongs to a named flight.
         folder = self.target_folder_edit.text().strip()

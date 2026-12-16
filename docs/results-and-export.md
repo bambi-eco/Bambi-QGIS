@@ -89,9 +89,14 @@ Two limits of 5.x data, both reported when they apply:
 A QGIS project can hold several flights. The **Flight** box at the top of the
 Input tab shows the active one; **Rename…** renames it and 🗑 removes it.
 
-- **Adding a new flight:** type its name into the **Name** field and press
-  `+` (or Enter). The flight is added and becomes active; then set its
-  **Target folder** further down the Input tab. `+` does not ask for a folder.
+- **Adding a new flight:** fill in the Flight box from top to bottom - the
+  **Name**, the **Target Folder** and, if you know it already, the **Target
+  CRS** - and press **+ Add Flight**. Nothing is created before that. While a
+  name is typed in, folder and CRS are those of the new flight; the active
+  flight keeps its own, and its inputs and the other tabs are locked. Clear
+  the name to go back to it. Without a name in the field, folder and CRS are
+  the active flight's, and changing them changes that flight. A flight can be
+  added without a folder, too, and then waits for the one you enter next.
   You are asked whether the new flight copies the current flight's settings
   or starts from the defaults. Its recordings are empty either way, and
   *default* means what a new project shows (since 9.1; before, a default
@@ -105,7 +110,7 @@ Input tab shows the active one; **Rename…** renames it and 🗑 removes it.
   one flight (since 9.0.0). Names are unique within the project, nothing is
   suggested, and `Thermal`, `RGB` and `BAMBI Survey` are not available because
   they title the plugin's own layer groups. If a target folder is set before
-  any flight exists, the plugin uses the Name field or asks for the name; no
+  any flight exists and the Name field is empty, the plugin asks for the name; no
   step runs before the flight is named. Projects saved by an earlier version
   keep the name they had (derived from the folder).
 - The **target folder field checks the folder**: one that another flight
@@ -220,7 +225,7 @@ This is ordinary QGIS symbology - a rule-based style with a "Boxes" rule and a "
 Because a target folder describes itself, a folder that has already been
 through the pipeline can simply be added back. Pick it with **Browse and
 Add…**, or enter it as the target folder - of a new project's first flight,
-of a flight just added with `+`, or of the active flight, to point it there.
+of a new flight before pressing `+ Add Flight`, or of the active flight, to point it there.
 Choosing the recordings counts as well: it fills in `<their folder>/qgis`.
 The plugin notices the `project.gpkg` and result stores, lists what it
 found, and asks before it takes the folder over.
@@ -724,7 +729,8 @@ there.
 
 `detections.txt`, `georeferenced.txt`, `tracks.csv` and `tracks_pixel.csv` are
 still written beside the new files, controlled by **Also write legacy text
-outputs (.txt / .csv; will be removed in future)** under Output Configuration.
+outputs (.txt / .csv; will be removed in future)** in the Flight box of the Input
+tab.
 
 **Nothing in the plugin reads them.** Every step, layer, overlay and analytic
 reads the store, so turning the switch off costs nothing but disk writes - and

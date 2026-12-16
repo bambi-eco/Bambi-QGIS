@@ -45,7 +45,7 @@ class SettingsMixin:
         _alfs_engine, _alfs_raycaster = read_alfs_selection()
 
         # Parse CRS from text input
-        crs_text = self.target_crs_edit.text().strip().upper()
+        crs_text = self._flight_field("target_crs_edit").strip().upper()
         epsg = self._parse_epsg_from_text(crs_text)
 
         # Get rotation values - convert to radians if UI is in degrees mode
@@ -168,7 +168,7 @@ class SettingsMixin:
             "correction_path": self.correction_path_edit.text(),
 
             # Output
-            "target_folder": self.target_folder_edit.text(),
+            "target_folder": self._flight_field("target_folder_edit"),
             "target_epsg": epsg,
             "write_legacy_text_outputs": (
                 self.legacy_text_outputs_check.isChecked()
@@ -551,11 +551,11 @@ class SettingsMixin:
         """
         self._loading_config = True
         try:
+            self._leave_flight_draft(restore=False)
             self._flight_list = []
             self._active_flight_index = 0
             self._refresh_flight_combo()
             self.reset_config_to_defaults()
-            self.flight_name_edit.clear()
             # nothing is processed in a project without a flight
             self._check_existing_outputs("")
             self._refresh_migrate_button()
@@ -686,7 +686,7 @@ class SettingsMixin:
             return json.dumps(getattr(self, attr, None) or {}, sort_keys=True)
         widget = getattr(self, attr)
         if role in ("line", "crs"):
-            return widget.text()
+            return self._flight_field(attr)
         if role == "text":
             return widget.toPlainText()
         if role == "check":
@@ -766,7 +766,7 @@ class SettingsMixin:
 
         values = self._current_config_values()
 
-        target_folder = self.target_folder_edit.text().strip()
+        target_folder = self._flight_field("target_folder_edit").strip()
         name = (self._active_flight() or {}).get("name") or ""
         if target_folder and os.path.isdir(target_folder) and \
                 self._flight_owns(target_folder):
