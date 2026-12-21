@@ -217,6 +217,48 @@ The **Dependency Manager** provides a one-click download button that extracts th
 C:\Users\<YourUserName>\AppData\Roaming\QGIS\QGIS3\profiles\default\bambi_deps\<dji_thermal_sdk_v*>
 ```
 
+## Example flights
+
+To try the plugin without data of your own - or to work with published data - press **Download Example Flights…** at the top of the **Input** tab. A list opens with every flight of the [BAMBI dataset](https://github.com/bambi-eco/Dataset) on Zenodo.
+
+**The list is the dataset's own.** It is read, every time the window opens, from the summaries the dataset's repository keeps for its downloader (`flight_metadata/zenodo_upload_summary.json` for the labelled flights, `zenodo_upload_summary_raw.json` for the recordings, `splits.json`), and the files are fetched the way its `download_from_zenodo.py` fetches them. Nothing about the dataset is stored in the plugin, so new parts and corrected labels arrive without a new plugin version. Without a connection to GitHub the window does not open.
+
+| In the list | |
+|---|---|
+| **Flight** | The flight's number in the dataset, with a box to tick. Flight 306, one of the shortest, is ticked when the list opens. |
+| **Split** | `train`, `val` or `test`, as the dataset divides its flights. |
+| **Labelled** | Whether the labelled dataset has the flight: poses, hand-labelled animals, camera correction. |
+| **Recordings** | Whether the raw dataset has the flight's videos. |
+
+Click a column's header to put the list in its order. **Show** narrows the list to the flights that have every word you type in their number or split. **Select all** ticks every flight that is shown, **Select none** unticks all of them. Pointing at a row names the Zenodo records the flight is in.
+
+**Into** is the folder the flights are put in, each in one of its own (`flight_306`). Then press **Download**. For every ticked flight, one after the other:
+
+1. **The video is fetched** (with *Download video data* ticked), in the **version** chosen: the *processed* one - the labelled flight's whole archive, unpacked as the dataset's script leaves it - or the *raw* recordings. The archive is checked against the size and checksum Zenodo gives for it; a flight that does not fit on the disk is not begun; a download that broke off is continued the next time the flight is asked for.
+2. **The annotations are fetched** - everything in the labelled flight's archive that is no video and no picture (poses, labels, correction, metadata). They come with the processed video; otherwise they are read out of the archive on Zenodo in place: a megabyte or two instead of the archive.
+3. **The elevation model is made** from the [open worldwide models](dem.md#2-automatic-download-worldwide) - the bare ground at 15 m from Google's GEM-15, levelled to the Copernicus DEM. (For a flight in Austria and work that is to be kept, the 1 m terrain model of *Download DEM (Austria)* is the better one, and several gigabytes larger.)
+4. **The flight is added to the project** as *BAMBI flight \<number\>* with its settings stored in its folder (`flight_<number>/qgis`). The Input tab shows the first of the flights; the others are in the flight list.
+
+The button turns into **Cancel Download** while this runs and says which flight is being fetched. Stopping keeps what arrived: flights that are ready are added to the project. A flight that fails - no room, no connection, nothing of it in the dataset - does not cost the others; the message at the end names it.
+
+### What is fetched, and what is done with it
+
+| | |
+|---|---|
+| **Download video data** (ticked) | Fetch the flight's video - hundreds of megabytes to many gigabytes. **Unticked, only the poses and labels are fetched**: a few seconds per flight, and with the boxes below the flight's route and its labelled animals are in QGIS for a fast overview. The video can be fetched later by asking for the flight again. |
+| **Version** | Which video. **Processed** (the default): the labelled dataset's `<number>_matched_processed.mp4` - undistorted, thermal and RGB synchronised side by side, the video the poses and labels belong to. **Its frames are extracted at once**, as *Extract Frames* would: every frame is cut in two - the left half to `frames_t/`, the right half to `frames_w/` - the published poses become `poses_t.json` and `poses_w.json` (asked for or not: frames without poses are no extraction), and the masks `mask_T.png` and `mask_W.png`. The step shows as done, and the flight is ready for the Processing tab. **Raw**: the recordings as they came off the drone, with SRT files, flight log and both calibrations, filled into the Input tab for the plugin's own *Extract Frames*. A flight can have both: ask for it once with each. |
+| **Import flight route** (ticked) | The flight's published poses file - where the camera was for every frame of the published video - becomes the flight's own `poses_t.json`, placed on the flight's elevation model. *Generate Flight Route* is run on it, and the route is on the map at once. *Extract Frames* later replaces these poses with those of the frames it writes. |
+| **Import labels** | The animals labelled by hand - a box on every key frame, with species, sex and age - become label tracks of the flight, and the boxes on the frames between two key frames are filled in. They are what labels drawn in the [Labelling Tool](tools.md#labelling-tool) and added to the flight's detections are: in the tool, among the detections, and - after *Geo-Reference Detections* - on the map and in every analysis. Each carries the number it has in the dataset (`bambi_track`). |
+| **Use the published correction** (ticked) | The correction of the camera's position and angle that was published for the flight is set under *Configuration → Correction*. |
+
+**Labels and frames.** A label names a frame of the published video by its number, and a box by its pixels there. The plugin's own frames of the same flight are numbered differently and are another picture: the same view, cut closer. So a frame is found by the moment it was taken, and a box is scaled about the middle of the picture by the ratio of the two focal lengths. With the route imported, the labels are placed on the published frames at once. Without it they wait, and are placed when *Extract Frames* has run. **After every extraction that changes the frames, the dataset's labels are placed anew**: tracks that carry `bambi_track` are replaced by the published ones - changes made to them in the Labelling Tool are lost then - while tracks you drew yourself stay. Species the flight's list does not have are added to it with their scientific names; the dataset's "Unknown" and "No-animal" become `unknown` and `not-an-animal`. Sex and age are read exactly as the dataset's `docs/annotation-format.md` documents them (gender 1 = male, 2 = female; age 1 = juvenile, 2 = adult); the plugin has no reading of its own, so a correction in the dataset is a correction here.
+
+**The correction.** The dataset's corrections were found with a frame's heading used as a bearing on the map. The plugin [turns headings to the map's north](pipeline.md#headings-and-the-maps-north) itself, so that angle - the grid convergence - is taken out of the rotation about the vertical: the same camera, said the plugin's way. The published file and the plugin's version of it are both kept in `qgis/bambi_dataset/`. A correction that changes over ranges of frames names frames of the published video; when an extraction numbers the frames differently, the file is written anew with the ranges renumbered and the log says where it is.
+
+**Without the raw recordings** the elevation model covers the ground under the published poses; when they are fetched later it is made anew for the whole recording, and the flight's settings are completed.
+
+The data are published under **CC BY 4.0**; cite the Zenodo records the flights are from (pointing at a row of the list shows them).
+
 ## Installation problems
 
 **Git not found**: When installing the git-based dependencies from the shell, Git must be installed and available in the OSGeo4W Shell's PATH. On Windows, edit `OSGeo4W.bat` to add:

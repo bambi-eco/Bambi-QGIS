@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Geo-referencing and tracking against the 6.0 store.
 
-Implements EXCHANGE_FORMAT_PLAN.md §3.2, §3.3 and §12.2. This is where the
-identity model pays for itself:
+This is where the identity model - every detection has an id, and every
+later result refers to it - pays for itself:
 
 * geo-referencing keys its results on ``detection_id``, so a detection that
   cannot be placed on the DEM costs *itself* and is recorded in
@@ -22,7 +22,7 @@ Every detection ends up either geo-referenced or explicitly failed -
 import json
 import os
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import store
 
@@ -52,12 +52,31 @@ def has_store(target_folder: str, modality: str) -> bool:
 # Geo-referencing
 # ---------------------------------------------------------------------------
 
-def load_detections(target_folder: str, modality: str) -> List[dict]:
+#: What a tracker has to associate: every box that is not part of a track
+#: already. The boxes of a label track *are* a track - the labelling tool's
+#: own run, read together with the tracker's - so a tracker that picked them
+#: up as well made every hand-labelled animal exist twice. The parameter is
+#: 1 to leave them out and 0 for every box.
+_DETECTIONS_SQL = (
+    "SELECT d.detection_id, d.frame, d.x1, d.y1, d.x2, d.y2, "
+    "d.confidence, d.species_id, d.source_class FROM detections d "
+    "WHERE (? = 0 OR d.label_track_id IS NULL) ORDER BY d.detection_id")
+_GEOREFERENCED_SQL = (
+    "SELECT d.detection_id, d.frame, d.confidence, d.species_id, "
+    "g.gx1, g.gy1, g.gz1, g.gx2, g.gy2, g.gz2 "
+    "FROM detections d JOIN geo.detections_geo g USING (detection_id) "
+    "WHERE (? = 0 OR d.label_track_id IS NULL) "
+    "ORDER BY d.frame, d.detection_id")
+
+
+def load_detections(target_folder: str, modality: str,
+                    for_tracking: bool = False) -> List[dict]:
     """Detections to geo-reference, each carrying its ``detection_id``.
 
     Reading the boxes from the store rather than re-parsing ``detections.txt``
     is what removes the ordering assumption: nothing downstream has to line two
-    files up row by row.
+    files up row by row. *for_tracking* leaves out the hand-labelled boxes
+    (they are tracks already).
     """
     path = store.stage_path(target_folder, store.DETECTIONS, modality)
     if not os.path.isfile(path):
@@ -65,8 +84,21 @@ def load_detections(target_folder: str, modality: str) -> List[dict]:
     conn = store.open_store(path, store.DETECTIONS, modality)
     try:
         return [dict(row) for row in conn.execute(
-            "SELECT detection_id, frame, x1, y1, x2, y2, confidence, "
-            "species_id, source_class FROM detections ORDER BY detection_id")]
+            _DETECTIONS_SQL, (1 if for_tracking else 0,))]
+    finally:
+        conn.close()
+
+
+def labelled_boxes(target_folder: str, modality: str) -> int:
+    """How many detections are hand-labelled boxes (tracks already)."""
+    path = store.stage_path(target_folder, store.DETECTIONS, modality)
+    if not os.path.isfile(path):
+        return 0
+    conn = store.open_store(path, store.DETECTIONS, modality)
+    try:
+        return int(conn.execute(
+            "SELECT COUNT(*) AS n FROM detections "
+            "WHERE label_track_id IS NOT NULL").fetchone()["n"])
     finally:
         conn.close()
 
@@ -109,8 +141,11 @@ def record_georeference(target_folder: str, modality: str,
     return {"resolved": len(resolved), "failed": len(failures)}
 
 
-def load_georeferenced(target_folder: str, modality: str) -> List[dict]:
-    """Geo-referenced boxes joined to their detections, ordered by id."""
+def load_georeferenced(target_folder: str, modality: str,
+                       for_tracking: bool = False) -> List[dict]:
+    """Geo-referenced boxes joined to their detections, ordered by id.
+    *for_tracking* leaves out the hand-labelled boxes
+    (they are tracks already)."""
     geo_path = store.stage_path(target_folder, store.GEOREFERENCED, modality)
     det_path = store.stage_path(target_folder, store.DETECTIONS, modality)
     if not (os.path.isfile(geo_path) and os.path.isfile(det_path)):
@@ -121,10 +156,7 @@ def load_georeferenced(target_folder: str, modality: str) -> List[dict]:
         from . import gpkg
         gpkg.attach(conn, geo_path, "geo")
         rows = [dict(row) for row in conn.execute(
-            "SELECT d.detection_id, d.frame, d.confidence, d.species_id, "
-            "g.gx1, g.gy1, g.gz1, g.gx2, g.gy2, g.gz2 "
-            "FROM detections d JOIN geo.detections_geo g USING (detection_id) "
-            "ORDER BY d.frame, d.detection_id")]
+            _GEOREFERENCED_SQL, (1 if for_tracking else 0,))]
         gpkg.detach(conn, "geo")
         return rows
     finally:
@@ -203,7 +235,7 @@ def record_tracks(target_folder: str, modality: str,
 
     A new ``track_runs`` row is created and made active; earlier runs are kept
     but deactivated, so comparing trackers stays possible and re-running one
-    never disturbs another (§3.3).
+    never disturbs another.
     """
     members = list(members)
 
@@ -246,6 +278,20 @@ def record_tracks(target_folder: str, modality: str,
             "members": len(members), "generation": generation}
 
 
+_SUPERSEDED_BY_ORIGIN_SQL = (
+    "SELECT l.origin_track_id AS track_id FROM label_tracks l "
+    "JOIN trk.tracks mine ON mine.track_id = l.track_id "
+    "WHERE l.origin_track_id IS NOT NULL")
+_SUPERSEDED_BY_DETECTION_SQL = (
+    "SELECT DISTINCT m.track_id AS track_id FROM label_keyframes k "
+    "JOIN label_tracks l ON l.label_track_id = k.label_track_id "
+    "JOIN trk.tracks mine ON mine.track_id = l.track_id "
+    "JOIN trk.track_members m ON m.detection_id = k.origin_detection_id "
+    "JOIN trk.tracks t ON t.track_id = m.track_id "
+    "JOIN trk.track_runs r ON r.run_id = t.run_id "
+    "WHERE k.origin_detection_id IS NOT NULL AND r.kind != 'manual'")
+
+
 def superseded_track_ids(target_folder: str, modality: str) -> set:
     """Tracker tracks that a label track was imported from, and now replaces.
 
@@ -253,17 +299,39 @@ def superseded_track_ids(target_folder: str, modality: str) -> set:
     track; once that label track is materialised, both describe the same
     animal. Counting them together would double it, so the original is
     superseded - but *only* that one. A label track drawn from scratch has no
-    ``origin_track_id`` and supersedes nothing (§8.2).
+    origin and supersedes nothing.
+
+    Which track is "the original" is told two ways:
+
+    * by its id (``origin_track_id``) - exact, for as long as the tracker run
+      the label was imported from exists;
+    * by the detections the label's key frames were copied from
+      (``origin_detection_id``): a tracker track that holds one of them is
+      the same animal. This is what still holds after the tracker has run
+      again and given the animal a new track - and what covers the second
+      track of two that were merged into one label.
+
+    A label track replaces something only while its own track exists: one
+    that was never exported, or whose track is gone with a reset, hides
+    nothing - or the animal would not count at all.
     """
-    path = store.stage_path(target_folder, store.LABELS, modality)
-    if not os.path.isfile(path):
+    labels = store.stage_path(target_folder, store.LABELS, modality)
+    tracks = store.stage_path(target_folder, store.TRACKS, modality)
+    if not (os.path.isfile(labels) and os.path.isfile(tracks)):
         return set()
 
-    conn = store.open_store(path, store.LABELS, modality)
+    from . import gpkg
+
+    conn = store.open_store(labels, store.LABELS, modality)
     try:
-        return {int(row["origin_track_id"]) for row in conn.execute(
-            "SELECT origin_track_id FROM label_tracks "
-            "WHERE origin_track_id IS NOT NULL AND track_id IS NOT NULL")}
+        gpkg.attach(conn, tracks, "trk")
+        try:
+            return {int(row["track_id"])
+                    for statement in (_SUPERSEDED_BY_ORIGIN_SQL,
+                                      _SUPERSEDED_BY_DETECTION_SQL)
+                    for row in conn.execute(statement)}
+        finally:
+            gpkg.detach(conn, "trk")
     finally:
         conn.close()
 
@@ -497,11 +565,105 @@ def track_species(target_folder: str, modality: str) -> Dict[int, int]:
     return identified
 
 
+def majority_species(boxes: Iterable[Tuple[Optional[int], Optional[float]]]
+                     ) -> int:
+    """The species most boxes of a track carry.
+
+    :param boxes: ``(species_id, confidence)`` per box
+    :return: the species of most boxes that have one - a box still on the
+        fallback (``animal``) says nothing and has no vote. Equal numbers go
+        to the higher summed confidence, then to a named species over
+        ``unknown`` / ``not-an-animal``, then to the lower id; no box with a
+        species leaves the fallback.
+    """
+    count: Dict[int, int] = {}
+    weight: Dict[int, float] = {}
+    for species_id, confidence in boxes:
+        if species_id is None:
+            continue
+        species_id = int(species_id)
+        if species_id == store.FALLBACK_SPECIES_ID:
+            continue
+        count[species_id] = count.get(species_id, 0) + 1
+        weight[species_id] = weight.get(species_id, 0.0) + float(
+            confidence or 0.0)
+    if not count:
+        return store.FALLBACK_SPECIES_ID
+    return max(count, key=lambda s: (count[s], weight[s], s > 0, -abs(s)))
+
+
+def animal_species(target_folder: str, modality: str,
+                   include_manual: bool = True) -> Dict[int, int]:
+    """``{track_id: species_id}`` - what species each tracked animal is.
+
+    One answer for every consumer that counts animals (the survey
+    analytics, the track inventory): **the track's own species where the
+    animal was identified** - by a classifier, by hand, or synced across
+    from the other camera - **and otherwise the species most of its boxes
+    carry**, which is what the detector's class mapping made of them.
+
+    The tools used to ask three different things: the census the track
+    (``animal`` for every track no classifier had named, whatever the
+    detector called its boxes), the density heatmap each box (an animal the
+    detector called roe deer on two frames and chamois on a third counted
+    once for each species, at two places), distance sampling and the
+    population estimate the last box.
+
+    Covers the tracks the analyses read - the active tracker run and the
+    labelling tool's, without the tracks a label replaced - that have at
+    least one box. ``not-an-animal`` is a species here like any other: the
+    caller decides that it does not count.
+    """
+    det_path = store.stage_path(target_folder, store.DETECTIONS, modality)
+    trk_path = store.stage_path(target_folder, store.TRACKS, modality)
+    if not (os.path.isfile(det_path) and os.path.isfile(trk_path)):
+        return {}
+    run_ids = analysis_runs(target_folder, modality,
+                            include_manual=include_manual)
+    if not run_ids:
+        return {}
+    superseded = superseded_track_ids(target_folder, modality)
+    placeholders = ", ".join("?" for _ in run_ids)
+
+    conn = store.open_store(det_path, store.DETECTIONS, modality)
+    try:
+        from . import gpkg
+        gpkg.attach(conn, trk_path, "trk")
+        rows = conn.execute(
+            "SELECT t.track_id, t.species_id AS own, d.species_id AS box, "
+            "d.confidence FROM trk.track_members m "
+            "JOIN trk.tracks t ON t.track_id = m.track_id "
+            "JOIN detections d ON d.detection_id = m.detection_id "
+            f"WHERE t.run_id IN ({placeholders})",  # nosec B608 - ints only
+            run_ids).fetchall()
+        gpkg.detach(conn, "trk")
+    finally:
+        conn.close()
+
+    own: Dict[int, Optional[int]] = {}
+    boxes: Dict[int, List[Tuple[Optional[int], Optional[float]]]] = {}
+    for row in rows:
+        track_id = int(row["track_id"])
+        if track_id in superseded:
+            continue
+        own[track_id] = row["own"]
+        boxes.setdefault(track_id, []).append((row["box"], row["confidence"]))
+
+    species: Dict[int, int] = {}
+    for track_id, members in boxes.items():
+        named = own[track_id]
+        if named is not None and int(named) != store.FALLBACK_SPECIES_ID:
+            species[track_id] = int(named)
+        else:
+            species[track_id] = majority_species(members)
+    return species
+
+
 def track_orphans(target_folder: str, modality: str) -> List[int]:
     """Track members pointing at a detection that no longer exists.
 
     Should always be empty: a producer may only delete rows it owns, and
-    deleting detections invalidates the tracking stage (§7).
+    deleting detections invalidates the tracking stage.
     """
     det_path = store.stage_path(target_folder, store.DETECTIONS, modality)
     trk_path = store.stage_path(target_folder, store.TRACKS, modality)

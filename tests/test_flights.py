@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Flights and stored configuration (EXCHANGE_FORMAT_PLAN.md §10.2).
+"""Flights and stored configuration.
 
 The constraint under test throughout is that one flight is one target folder.
 It is not a convention: the stage files are per folder and modality with no
@@ -112,7 +112,7 @@ def test_adding_a_flight(tmp_path):
 
 
 def test_two_flights_cannot_share_a_folder(tmp_path):
-    """They would overwrite each other's detections (§10.2)."""
+    """They would overwrite each other's detections."""
     folder = str(tmp_path / "a")
     existing = flights.add_flight([], "Meadow", folder)
     with pytest.raises(FlightError, match="already uses this folder"):
@@ -228,7 +228,7 @@ def test_find_by_folder(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Adding a flight to a multi-project analysis (§10.2)
+# Adding a flight to a multi-project analysis
 # ---------------------------------------------------------------------------
 
 def test_dem_metadata_comes_from_the_flights_own_config(tmp_path):
@@ -289,7 +289,7 @@ def test_analysis_entries_of_an_empty_project():
 
 
 # ---------------------------------------------------------------------------
-# What a new flight starts with (§10.2)
+# What a new flight starts with
 # ---------------------------------------------------------------------------
 
 RECORDINGS = ["Input/ThermalVideoPaths", "Input/RgbVideoPaths",
@@ -325,6 +325,43 @@ def test_defaults_reset_the_processing_settings():
     assert values["Detection/Confidence"] == entry.default
 
 
+def test_default_means_what_a_new_form_shows():
+    """Not the schema's default, which is what a project saved before the
+    setting existed is loaded with - and for many settings an empty value."""
+    form = {"Classification/CropPadding": 0.25, "Input/VideoMode": True,
+            "Ortho/Method": 4, "Detection/Confidence": 0.4}
+    values = flights.new_flight_values(_current(), False, defaults=form)
+    for key, value in form.items():
+        assert values[key] == value, key
+
+
+def test_a_copied_flight_takes_its_inputs_from_a_new_form():
+    """Copying keeps the settings; the recordings are cleared to what a new
+    form shows - video mode, not the empty value that meant photo mode."""
+    form = {"Input/VideoMode": True, "Detection/Confidence": 0.4}
+    values = flights.new_flight_values(_current(), True, defaults=form)
+    assert values["Input/VideoMode"] is True
+    assert values["Detection/Confidence"] == 0.77        # copied
+    for key in RECORDINGS:
+        assert values[key] == "", key
+
+
+def test_a_setting_the_form_does_not_name_falls_back_on_the_schema():
+    values = flights.new_flight_values({}, False, defaults={})
+    entry = [e for e in config_schema.CONFIG_ENTRIES
+             if e.key == "Detection/Confidence"][0]
+    assert values["Detection/Confidence"] == entry.default
+    assert set(values) == {e.key for e in config_schema.CONFIG_ENTRIES}
+
+
+def test_the_crop_padding_is_the_one_the_classifiers_were_trained_with():
+    from bambi_wildlife_detection.core.classification import CropConfig
+
+    entry = [e for e in config_schema.CONFIG_ENTRIES
+             if e.key == "Classification/CropPadding"][0]
+    assert entry.default == CropConfig().padding == 0.25
+
+
 def test_the_crs_is_a_setting_not_a_recording():
     """Blanking it on every new flight would only have to be retyped."""
     assert not flights.is_recording_input("Input/TargetCrs")
@@ -349,6 +386,31 @@ def test_recording_inputs_are_recognised(key):
 def test_non_input_keys_are_never_recordings():
     assert not flights.is_recording_input("Detection/Confidence")
     assert not flights.is_recording_input("ALFS/TileSize")
+
+
+@pytest.mark.parametrize("copy_configuration", [True, False])
+def test_frame_range_corrections_stay_with_their_flight(copy_configuration):
+    """They name frames of one recording; on the next flight they would shift
+    whatever happens to carry those frame numbers. The thermal curve was
+    fitted to one flight's photos and is an input like them."""
+    current = _current()
+    current["Correction/AdditionalCorrections"] = '[{"start": 0, "end": 99}]'
+    current["Input/ThermalVisCurve"] = '{"domain_lo": 2.0, "domain_hi": 30.0}'
+    assert flights.is_recording_input("Correction/AdditionalCorrections")
+    assert flights.is_recording_input("Input/ThermalVisCurve")
+
+    values = flights.new_flight_values(current, copy_configuration)
+
+    assert values["Correction/AdditionalCorrections"] == ""
+    assert values["Input/ThermalVisCurve"] == ""
+
+
+def test_the_camera_mount_correction_follows_the_configuration_choice():
+    """Unlike the frame ranges, the constant offsets describe the drone."""
+    key = [e.key for e in config_schema.CONFIG_ENTRIES
+           if e.key.startswith("Correction/")
+           and e.key != "Correction/AdditionalCorrections"]
+    assert key and not any(flights.is_recording_input(k) for k in key)
 
 
 def test_every_schema_key_gets_a_value():

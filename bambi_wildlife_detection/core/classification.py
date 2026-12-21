@@ -18,6 +18,7 @@ import time
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from . import hf_access
+from . import quiet
 
 #: Fill value for the parts of a crop window that fall outside the frame.
 #: Mid-grey rather than black: an animal at the frame edge otherwise gets a
@@ -193,6 +194,21 @@ def split_revision(model_id: str) -> Tuple[str, str]:
     return text, ""
 
 
+def resolve_revision(model_id: str) -> Tuple[str, str]:
+    """:func:`split_revision`, with the commit this release was tested with
+    where none is named and the repository is one the plugin knows
+    (:mod:`core.model_pins`) - its default backbone, SAM3.
+
+    So the defaults are pinned and a repository of the user's own is not:
+    that one is theirs to pin with ``@<commit>``. ``@main`` on a default
+    follows its latest state deliberately.
+    """
+    from . import model_pins
+
+    repo, revision = split_revision(model_id)
+    return repo, revision or model_pins.revision_of(repo)
+
+
 def resolve_device(preference: str = "auto") -> str:
     """``"cuda"`` or ``"cpu"``, honouring the user's choice where possible."""
     if preference == "cpu":
@@ -226,8 +242,8 @@ def reduced_precision_dtype():
         probe = getattr(torch.cuda, "is_bf16_supported", None)
         if probe is not None and probe():
             return getattr(torch, "bfloat16", None)
-    except Exception:  # nosec B110
-        pass
+    except Exception:
+        quiet.detail("bfloat16 support could not be asked for; half precision is used")
     return None
 
 
@@ -244,7 +260,7 @@ class Backbone:
                  # hardcoded credential.
                  token: str = "",  # nosec B107
                  device: str = "auto", fp16: bool = True, log_fn=None):
-        self.model_id, self.revision = split_revision(
+        self.model_id, self.revision = resolve_revision(
             model_id or hf_access.DEFAULT_BACKBONE)
         self.models_dir = models_dir
         self.token = token
@@ -354,8 +370,8 @@ class Backbone:
             self.device = "cpu"
             try:
                 torch.cuda.empty_cache()
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.detail("The graphics card's cache could not be emptied")
             where = "cpu (the fp32 weights do not fit on the GPU)"
         if self._log:
             self._log(f"{reason}; continuing in fp32 on {where}")
@@ -922,7 +938,7 @@ UNNAMED_CLASS = "class %d"
 def head_classes(module, feature_dim: int = 0) -> Tuple[List[str], str]:
     """The head's class list and where it came from.
 
-    Three sources, in order of how much they tell us (see the plan, §5.3):
+    Three sources, in order of how much they tell us (see CLASSIFICATION_PLAN.md, §5.3):
 
     ``classes``
         the ``m.classes`` attribute our own heads export.
@@ -1068,7 +1084,7 @@ class Head:
 
 
 # ---------------------------------------------------------------------------
-# Which frames a track votes over (see the plan, §5.2a)
+# Which frames a track votes over (see CLASSIFICATION_PLAN.md, §5.2a)
 # ---------------------------------------------------------------------------
 
 #: Where the set of votable frames came from, recorded per track so two runs
@@ -1088,29 +1104,66 @@ def visible_detections(detection_ids: Sequence[int],
     """The frames a track's species and sex votes may use.
 
     Occlusion is a *quality filter, not a prerequisite*: species and sex have
-    to work whether or not it ran. Three sources, in order - the occlusion
-    head if it ran, otherwise the stored annotations (which is what the
-    labelling tool writes, and a hand annotation is better evidence than a
-    78 %-accurate head), otherwise every frame.
+    to work whether or not it ran. So it is decided **frame by frame**, by
+    the best that is known about that frame:
 
-    The third case is reported rather than silent: voting over occluded frames
-    while the UI claims "visible only" would be the wrong kind of quiet.
+    * the occlusion head's call, where the head has one;
+    * otherwise the value stored on the detection - what the labelling tool
+      writes;
+    * otherwise nothing is known, and a frame that nobody called occluded
+      votes.
+
+    It used to be decided once for the whole flight: as soon as *any*
+    detection had a label, every frame without one counted as occluded. One
+    hand-labelled track with an occlusion value therefore left every tracker
+    track without a single frame to vote with, and none of them got a
+    species; calls of the head left over from before a detection re-run did
+    the same.
+
+    :return: ``(frames that may vote, where the answer came from)`` - the
+        second one of the ``FRAMES_FROM_*``: the head when it had a call for
+        any of the track's frames, else the annotations, else
+        :data:`FRAMES_FROM_NOTHING`, which is reported rather than silent
+        (voting over occluded frames while the UI claims "visible only"
+        would be the wrong kind of quiet).
     """
     ids = [int(i) for i in detection_ids]
     if use_all:
         return ids, FRAMES_FROM_ALL
 
-    if head_labels:
-        clear = set(clear_head_labels)
-        chosen = [i for i in ids if head_labels.get(i) in clear]
+    head_labels = head_labels or {}
+    annotated = annotated or {}
+    clear_head = set(clear_head_labels)
+    clear_noted = set(clear_annotations)
+    chosen = []
+    by_head = by_annotation = 0
+    for detection_id in ids:
+        if detection_id in head_labels:
+            by_head += 1
+            if head_labels[detection_id] in clear_head:
+                chosen.append(detection_id)
+        elif detection_id in annotated:
+            by_annotation += 1
+            if annotated[detection_id] in clear_noted:
+                chosen.append(detection_id)
+        else:
+            chosen.append(detection_id)
+
+    if by_head:
         return chosen, FRAMES_FROM_HEAD
-
-    if annotated:
-        clear = set(clear_annotations)
-        chosen = [i for i in ids if annotated.get(i) in clear]
+    if by_annotation:
         return chosen, FRAMES_FROM_ANNOTATIONS
+    return chosen, FRAMES_FROM_NOTHING
 
-    return ids, FRAMES_FROM_NOTHING
+
+def unlabelled_voters(voting_frames: Dict[int, Sequence[int]],
+                      head_labels: Optional[Dict[int, str]] = None,
+                      annotated: Optional[Dict[int, object]] = None) -> int:
+    """How many of the frames that vote do so without any occlusion label -
+    for the log, so that an unfiltered vote is never a silent one."""
+    known = set(head_labels or ()) | set(annotated or ())
+    return sum(1 for frames in voting_frames.values()
+               for detection_id in frames if detection_id not in known)
 
 
 # ---------------------------------------------------------------------------

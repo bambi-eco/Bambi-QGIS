@@ -16,6 +16,7 @@ skipped or marked at the point of use. The *pose* of a duplicated frame
 
 import json
 import os
+import re
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 #: The key a frozen frame carries in ``poses["images"][i]``.
@@ -124,6 +125,38 @@ def extract_with_flag(extract, *args, flag_duplicates: bool = False, **kwargs):
             "frames' on the Extraction tab.") from exc
 
 
+#: How the video extractor names a frame image: the frame's number in this
+#: extraction, in the video and in the subtitle track.
+_VIDEO_FRAME_NAME = re.compile(r"^\d+-\d+-\d+\.(jpe?g|png)$", re.IGNORECASE)
+
+
+def remove_unlisted_frames(frames_folder: str,
+                           images: Optional[Sequence[dict]]) -> int:
+    """Delete the video frames of an earlier extraction that *images* - the
+    frame list just written - no longer names; returns how many.
+
+    With another sampling rate or range the same video yields differently
+    named frames, and those of the previous extraction would stay beside the
+    new ones for good. Only files named like the extractor names its frames
+    are touched, and nothing at all when the new list is empty.
+    """
+    listed = {os.path.basename(str(image.get("imagefile") or ""))
+              for image in images or []}
+    listed.discard("")
+    if not listed or not os.path.isdir(frames_folder):
+        return 0
+    removed = 0
+    for name in os.listdir(frames_folder):
+        if name in listed or not _VIDEO_FRAME_NAME.match(name):
+            continue
+        try:
+            os.remove(os.path.join(frames_folder, name))
+        except OSError:
+            continue
+        removed += 1
+    return removed
+
+
 def record_flag_setting(path: str, flagged_on: bool) -> int:
     """Note in the poses file whether duplicates were flagged; returns the
     number of duplicated frames in it."""
@@ -148,3 +181,55 @@ def flag_setting(target_folder: str, modality: str) -> Optional[bool]:
     if not data.get("images"):
         return None
     return bool(data.get(FLAGGED_KEY, False))
+
+
+def image_size(path: str) -> Optional[Tuple[int, int]]:
+    """``(width, height)`` of the image at *path*, read from its header;
+    ``None`` when it cannot be read."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        from PIL import Image
+        with Image.open(path) as image:
+            width, height = image.size
+    except Exception:  # nosec B110 - no PIL, or not an image it knows
+        try:
+            import cv2
+            image = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        except Exception:  # nosec B110
+            return None
+        if image is None:
+            return None
+        height, width = image.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    return int(width), int(height)
+
+
+def frame_size(target_folder: str, modality: str,
+               images: Optional[Sequence[dict]] = None
+               ) -> Optional[Tuple[int, int]]:
+    """``(width, height)`` of the extracted frames of a camera - of the
+    first one that is on disk; ``None`` when none is.
+
+    Frame extraction writes square frames unless "Preserve original aspect
+    ratio" is ticked, so the shape of a camera's frames is a property of the
+    flight, not a constant - and a camera model that assumes a square frame
+    casts every ray of a 16:9 frame too close to the image centre.
+    """
+    if images is None:
+        images = load_images(target_folder, modality)
+    folder = os.path.join(target_folder, f"frames_{modality}")
+    for entry in images or ():
+        name = (entry or {}).get("imagefile") or ""
+        size = image_size(os.path.join(folder, name)) if name else None
+        if size is not None:
+            return size
+    return None
+
+
+def aspect_ratio(size: Optional[Tuple[int, int]]) -> float:
+    """Width over height of a frame *size*; 1.0 when the size is unknown."""
+    if not size or not size[1]:
+        return 1.0
+    return float(size[0]) / float(size[1])

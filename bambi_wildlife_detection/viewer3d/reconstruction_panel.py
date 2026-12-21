@@ -20,6 +20,7 @@ from ..core import flight_reconstruction as fr
 from ..core import flight_viewer as fv
 from ..core import flight_viewer_geometry as geo
 from .qt import QtCore, QtWidgets, Signal
+from ..core import quiet
 
 COLOR_RGB = "rgb"
 COLOR_THERMAL = "thermal"
@@ -88,15 +89,15 @@ class ReconWorker(QtCore.QThread):
         result = dict(job=job, out_dir=out, files=[])
         started = time.monotonic()
 
-        views = []
-        for n, i in enumerate(keys):
-            fr._check(cancel)
-            self.progress.emit(f"Loading frame {i}", 0.05 * n / len(keys))
-            img = _load_rgb(rgb.frame_path(i), job["max_edge"])
-            if img is not None:
-                views.append(fr.View(i, rgb.camera(i), img, mask=_load_mask(
-                    job["mask_w"], img.shape[1], img.shape[0],
-                    job["mask_erosion"])))
+        # The views hold no image: each is read when a step needs it, and
+        # a limited amount of them kept. All keyframes at once, as float
+        # images, were 11 MB each - more memory than there is for any
+        # longer range.
+        views = fr.lazy_views(
+            keys, rgb.camera,
+            lambda i: _load_rgb(rgb.frame_path(i), job["max_edge"]),
+            lambda w, h: _load_mask(job["mask_w"], w, h, job["mask_erosion"]),
+            progress=self._step(0.0, 0.05), cancel=cancel)
         if len(views) < 3:
             raise RuntimeError("At least three readable keyframes are needed.")
         result["views"] = [v.index for v in views]
@@ -177,16 +178,12 @@ class ReconWorker(QtCore.QThread):
                 idx = sorted({fv.matching_frame(rgb.images, thermal.images, i)
                               for i in range(job["start"], job["end"] + 1,
                                              max(1, job["thermal_step"]))})
-                tviews = []
-                for i in idx:
-                    fr._check(cancel)
-                    img = _load_rgb(thermal.frame_path(i), job["max_edge"])
-                    if img is not None:
-                        tviews.append(fr.View(i, thermal.camera(i), img,
-                                              mask=_load_mask(job["mask_t"],
-                                                              img.shape[1],
-                                                              img.shape[0],
-                                                              job["mask_erosion"])))
+                tviews = fr.lazy_views(
+                    idx, thermal.camera,
+                    lambda i: _load_rgb(thermal.frame_path(i), job["max_edge"]),
+                    lambda w, h: _load_mask(job["mask_t"], w, h,
+                                            job["mask_erosion"]),
+                    cancel=cancel)
                 if tviews:
                     result["thermal_grid"], result["thermal"] = \
                         ortho(tviews, 0.85, 0.95)
@@ -294,8 +291,8 @@ class ReconWorker(QtCore.QThread):
                            "generator": "BAMBI 3D Flight Viewer reconstruction"},
                           fh, indent=2, default=float)
             files += [path, os.path.join(out, "surface.json")]
-        except Exception:  # nosec B110 - the mesh is an extra
-            pass
+        except Exception:  # the mesh is an extra
+            quiet.problem("The surface mesh (surface.glb) could not be written; the other results are there")
         return files
 
 
@@ -528,8 +525,8 @@ class ReconstructionPanel(QtWidgets.QWidget):
                 result["sparse"] = (pts, cols, None)
                 result["files"].append(ply)
                 parts.append(f"{len(pts):,} sparse points")
-            except Exception:  # nosec B110 - an unreadable file is skipped
-                pass
+            except Exception:  # an unreadable file is skipped
+                quiet.problem(f"The earlier reconstruction's points ({ply}) could not be read and are left out")
         npz = os.path.join(out, fr.SURFACE_FILE)
         if os.path.isfile(npz):
             try:
@@ -557,8 +554,8 @@ class ReconstructionPanel(QtWidgets.QWidget):
                         if os.path.isfile(os.path.join(out, name))}
                     result["files"].append(npz)
                     parts.append(f"surface {grid.width}×{grid.height} cells")
-            except Exception:  # nosec B110 - an unreadable file is skipped
-                pass
+            except Exception:  # an unreadable file is skipped
+                quiet.problem(f"The earlier reconstruction's surface ({npz}) could not be read and is left out")
         if not parts:
             return
         self.result = result

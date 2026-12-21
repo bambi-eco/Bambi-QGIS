@@ -6,10 +6,20 @@
 # service from the unit and integration images and is not part of the normal
 # test loop (it pulls the multi-GB qgis/qgis base).
 #
-# Heavy pipeline dependencies (torch, alfspy, cv2, rasterio, bambi) are
-# imported lazily by the processing code and are NOT needed to construct the
-# widgets, so they are intentionally omitted to keep this image lean.
+# The heavy pipeline dependencies (torch, bambi) are imported lazily by the
+# processing code and are NOT needed to construct the widgets, so they are
+# intentionally omitted to keep this image lean.
 FROM qgis/qgis:release-3_34
+
+# rasterio writes and reads the environment rasters the Environment panel
+# tests put on the map. The distribution's package, not the PyPI wheel: it is
+# built against the same libgdal and numpy as the QGIS in this image, where a
+# current wheel would pull a newer numpy over the one QGIS is compiled for.
+# rtree (trimesh's ray queries) for the same reason: the wheel brings a
+# libspatialindex of its own, which crashes next to the one QGIS has loaded.
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends python3-rasterio python3-rtree && \
+    rm -rf /var/lib/apt/lists/*
 
 # Keep bytecode out of the bind-mounted source tree, so a run on the host
 # cannot leave .pyc files this container then reuses with host paths baked in
@@ -21,8 +31,22 @@ ENV PYTHONPYCACHEPREFIX=/tmp/pycache
 # survey-area reader; users get it with bambi_detection, same pin) are added.
 # --break-system-packages is required on the newer (PEP 668) base; the
 # fallback covers older bases where the flag is unknown.
-RUN pip3 install --no-cache-dir --break-system-packages pytest pytest-cov requests shapely==2.0.7 \
-    || pip3 install --no-cache-dir pytest pytest-cov requests shapely==2.0.7
+# pyrr (pure Python) is the quaternion maths of the camera-pose convention
+# tests.
+RUN pip3 install --no-cache-dir --break-system-packages pytest pytest-cov requests shapely==2.0.7 pyrr \
+    || pip3 install --no-cache-dir pytest pytest-cov requests shapely==2.0.7 pyrr
+
+# OpenCV: the track mode of the Correction Wizard looks at the frames. The
+# headless build brings no Qt of its own to clash with QGIS's, and 4.10 is
+# content with the numpy QGIS is compiled for.
+# alfspy: the camera-pose convention tests compare with the real one (the tag
+# the plugin installs, core/dependency_ops.py: ALFS_PY_TAG). Without its
+# dependencies, which would replace that numpy; trimesh and gltflib are the
+# pure-Python ones it imports (current trimesh needs a newer numpy).
+RUN pip3 install --no-cache-dir "numpy==$(python3 -c 'import numpy; print(numpy.__version__)')" \
+        opencv-python-headless==4.10.0.84 trimesh==4.6.6 gltflib && \
+    pip3 install --no-cache-dir --no-deps \
+        "https://github.com/bambi-eco/alfs_py/archive/refs/tags/v3.1.0.zip"
 
 # Offscreen Qt platform: no X server needed.
 ENV QT_QPA_PLATFORM=offscreen

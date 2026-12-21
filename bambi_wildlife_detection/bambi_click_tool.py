@@ -45,10 +45,24 @@ from qgis.PyQt.QtWidgets import QMessageBox
 
 from .bambi_feature_viewer import FeatureViewerDialog
 from .core import inspection
+from .gui_utils import mouse_xy
+from .core import quiet
 
 TRACK_TYPES = {"track_final", "track_path"}
 DETECTION_TYPE = "detection"
 FOV_TYPE = "fov"
+
+
+def _feature_value(feature, name: str):
+    """Attribute *name* of a map feature, ``None`` where the layer has no
+    such field or the value is NULL."""
+    try:
+        value = feature[name]
+    except (KeyError, IndexError):
+        return None
+    if value is None or (hasattr(value, "isNull") and value.isNull()):
+        return None
+    return value
 
 
 def open_track_in_viewer(main_window, target_folder: str, modality: str,
@@ -139,9 +153,10 @@ class BambiClickTool(QgsMapToolIdentify):
             return
 
         # Collect ALL results so we can apply mode-specific priority.
+        x, y = mouse_xy(event)
         results = self.identify(
-            event.x(),
-            event.y(),
+            x,
+            y,
             bambi_layers,
             QgsMapToolIdentify.IdentifyMode.TopDownAll,
         )
@@ -171,7 +186,7 @@ class BambiClickTool(QgsMapToolIdentify):
                             return
                     # Convert canvas pixel → map coordinate for click projection.
                     map_pt = self.canvas().getCoordinateTransform().toMapCoordinates(
-                        event.x(), event.y()
+                        x, y
                     )
                     click_xy = (map_pt.x(), map_pt.y())
                 else:
@@ -244,12 +259,11 @@ class BambiClickTool(QgsMapToolIdentify):
 
         same_frame = [d for d in all_dets if d["frame"] == frame_idx]
 
-        # Identify the clicked detection by matching confidence + class.
-        # Confidence is stored with 4 decimal places in both files.
-        clicked = [
-            d for d in same_frame
-            if d["class_id"] == det_class and abs(d["confidence"] - det_conf) < 0.0015
-        ]
+        # The clicked box, by the id the layer was built with - not by class
+        # and confidence, which two boxes of a frame can share.
+        clicked = inspection.clicked_detections(
+            same_frame, _feature_value(feature, "det_id"), det_conf,
+            det_class)
         not_clicked = [d for d in same_frame if d not in clicked]
 
         green_boxes = [
@@ -401,8 +415,8 @@ class BambiClickTool(QgsMapToolIdentify):
                             layer_xy, found["frame_idx_w"], image_path_w,
                             target_folder, dem_path, correction_path, "w",
                         )
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.problem("The clicked place could not be marked in the frame")
 
             frames.append(frame_dict)
 
@@ -577,8 +591,8 @@ class BambiClickTool(QgsMapToolIdentify):
                 if ok and value is not None:
                     return float(value) - origin[2]  # convert to local z
 
-        except Exception:  # nosec B110
-            pass
+        except Exception:
+            quiet.problem("The ground height could not be read from the DEM raster; 0 m is used")
         return 0.0
 
     # ------------------------------------------------------------------

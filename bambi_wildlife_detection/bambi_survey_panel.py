@@ -13,7 +13,8 @@ import os
 
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox,
     QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
@@ -21,6 +22,7 @@ from qgis.core import QgsProject
 
 from .core import flights as flights_core
 from .core import store
+from .core import survey as survey_core
 from .core.survey import Survey, SurveyFlight, flight_settings
 from .gui_utils import PLUGIN_SCOPE
 
@@ -28,7 +30,9 @@ from .gui_utils import PLUGIN_SCOPE
 ENTRY_FLIGHTS = "Survey/Flights"
 ENTRY_CAMERA = "Survey/Camera"
 ENTRY_FOLDER = "Survey/Folder"
-DEFAULT_FOLDER_NAME = "bambi_survey"
+ENTRY_SOURCE = "Survey/Source"
+ENTRY_CONFIRMED = "Survey/Confirmed"
+DEFAULT_FOLDER_NAME = survey_core.DEFAULT_FOLDER_NAME
 
 _FOLDER_ROLE = Qt.ItemDataRole.UserRole
 _ALIGN = Qt.AlignmentFlag
@@ -36,7 +40,8 @@ _RIGHT = _ALIGN.AlignRight | _ALIGN.AlignVCenter
 
 
 class SurveyFlightsPanel(QGroupBox):
-    """The "Survey" box: flights, camera and survey folder."""
+    """The "Survey" box: flights, camera, what is counted and the survey
+    folder."""
 
     #: Emitted when the flights, the camera or the folder change.
     changed = pyqtSignal()
@@ -47,6 +52,9 @@ class SurveyFlightsPanel(QGroupBox):
         #: Normalised folders of the ticked flights; ``None`` = not chosen
         #: yet, in which case the active flight is ticked.
         self._selected = None
+        #: The default survey folder handed out so far. Should the default
+        #: move while this one holds results, it is kept (see :meth:`folder`).
+        self._default_in_use = ""
 
         layout = QVBoxLayout(self)
         desc = QLabel(
@@ -87,8 +95,38 @@ class SurveyFlightsPanel(QGroupBox):
         self.camera_combo.currentIndexChanged.connect(
             lambda _i: self._emit_changed())
         row.addWidget(self.camera_combo)
+        row.addSpacing(12)
+        row.addWidget(QLabel("Count:"))
+        self.source_combo = QComboBox()
+        for source in survey_core.SOURCES:
+            self.source_combo.addItem(
+                survey_core.SOURCE_LABELS[source], source)
+        self.source_combo.setToolTip(
+            "What every tool on this tab counts.\n"
+            "Animals (tracks): each tracked animal once, with the species, "
+            "sex and age of the track.\n"
+            "Boxes (detections): every box - for still-photo surveys "
+            "without tracking; an animal on two photos counts twice.")
+        self.source_combo.currentIndexChanged.connect(
+            lambda _i: self._emit_changed())
+        row.addWidget(self.source_combo)
         row.addStretch()
         layout.addLayout(row)
+
+        self.confirmed_check = QCheckBox(
+            "Only animals confirmed by the other camera")
+        self.confirmed_check.setToolTip(
+            "Count only what both cameras saw: tracks of the camera chosen "
+            "above that 'Match Tracks' paired with a track of the other "
+            "camera. A warm stone or a tree stump rarely has a partner.\n"
+            "An animal only one camera could see - under canopy, at dusk - "
+            "is left out too, so counts and densities are a lower bound, "
+            "over the ground both cameras looked at. The camera above "
+            "still says where an animal is.\n"
+            "Every ticked flight with tracks must have been matched.")
+        self.confirmed_check.toggled.connect(
+            lambda _on: self._emit_changed())
+        layout.addWidget(self.confirmed_check)
 
         folder_row = QHBoxLayout()
         folder_row.addWidget(QLabel("Survey folder:"))
@@ -96,8 +134,11 @@ class SurveyFlightsPanel(QGroupBox):
         self.folder_edit.setToolTip(
             "Where the survey results (analytics_t / analytics_w) and the "
             "survey area are stored. Empty = 'bambi_survey' next to the QGIS "
-            "project.")
-        self.folder_edit.editingFinished.connect(self._emit_changed)
+            "project - next to the first ticked flight while the project "
+            "has not been saved.\nOnce that folder holds results it is "
+            "kept: it is entered here when saving the project elsewhere "
+            "would move it.")
+        self.folder_edit.editingFinished.connect(self._on_folder_edited)
         folder_row.addWidget(self.folder_edit)
         browse = QPushButton("…")
         browse.setMaximumWidth(30)
@@ -214,21 +255,49 @@ class SurveyFlightsPanel(QGroupBox):
             self, "Survey Folder", start)
         if folder:
             self.folder_edit.setText(folder)
-            self._emit_changed()
+            self._on_folder_edited()
+
+    def _on_folder_edited(self):
+        """The user chose the folder - or emptied the field to go back to
+        the default, wherever that is now."""
+        self._default_in_use = ""
+        self._emit_changed()
 
     def default_folder(self) -> str:
-        home = QgsProject.instance().homePath()
-        if home:
-            return os.path.join(home, DEFAULT_FOLDER_NAME)
-        chosen = self.selected_flights()
-        if chosen and chosen[0].get("target_folder"):
-            parent = os.path.dirname(os.path.normpath(
-                chosen[0]["target_folder"]))
-            return os.path.join(parent, DEFAULT_FOLDER_NAME)
-        return ""
+        """``bambi_survey`` next to the QGIS project; next to the first
+        ticked flight while the project has not been saved."""
+        return survey_core.default_folder(
+            QgsProject.instance().homePath(),
+            [flight.get("target_folder", "")
+             for flight in self.selected_flights()])
 
     def folder(self) -> str:
-        return self.folder_edit.text().strip() or self.default_folder()
+        """The survey folder: the one entered, else the default.
+
+        A default that holds results does not move. Saving the QGIS project
+        for the first time, saving it somewhere else or ticking another
+        flight first all change where the default *would* be - the folder
+        used so far is then entered in the field and stays the survey's
+        (:func:`core.survey.folder_to_keep`).
+        """
+        explicit = self.folder_edit.text().strip()
+        if explicit:
+            return explicit
+        default = self.default_folder()
+        keep = survey_core.folder_to_keep(self._default_in_use, default)
+        if keep:
+            self._default_in_use = ""
+            blocked = self.folder_edit.blockSignals(True)
+            self.folder_edit.setText(keep)
+            self.folder_edit.blockSignals(blocked)
+            self.dock.log(
+                f"Survey folder kept at {keep}: it holds this survey's "
+                "results. Change it in the Survey box to move the survey.")
+            return keep
+        # Remembered whether or not anything is in it yet: a tool that runs
+        # now writes there, and the project may be saved right after.
+        self._default_in_use = default
+        return default
 
     def _emit_changed(self):
         self._update_status()
@@ -272,7 +341,16 @@ class SurveyFlightsPanel(QGroupBox):
         return Survey(folder=self.folder(), modality=self.modality(),
                       flights=self.survey_flights(), species=species,
                       per_species=per_species, include_manual=include_manual,
-                      area_enabled=area_enabled)
+                      area_enabled=area_enabled, source=self.source(),
+                      confirmed=self.confirmed())
+
+    def confirmed(self) -> bool:
+        """Whether only animals both cameras saw are counted."""
+        return self.confirmed_check.isChecked()
+
+    def source(self) -> str:
+        """What the survey's tools count: ``"tracks"`` or ``"detections"``."""
+        return self.source_combo.currentData() or survey_core.TRACKS
 
     def epsg(self):
         """The ticked flights' common CRS, else the form's (for drawing)."""
@@ -305,11 +383,17 @@ class SurveyFlightsPanel(QGroupBox):
     # ------------------------------------------------------------------ #
 
     def save(self, project):
+        # Saving the project may be what moves the default folder: the one
+        # in use is entered in the field before the field is written.
+        self.folder()
         folders = [f["target_folder"] for f in self.selected_flights()]
         project.writeEntry(PLUGIN_SCOPE, ENTRY_FLIGHTS, json.dumps(folders))
         project.writeEntry(PLUGIN_SCOPE, ENTRY_CAMERA, self.modality())
         project.writeEntry(PLUGIN_SCOPE, ENTRY_FOLDER,
                            self.folder_edit.text().strip())
+        project.writeEntry(PLUGIN_SCOPE, ENTRY_SOURCE, self.source())
+        project.writeEntry(PLUGIN_SCOPE, ENTRY_CONFIRMED,
+                           "1" if self.confirmed() else "0")
 
     def load(self, project):
         raw, ok = project.readEntry(PLUGIN_SCOPE, ENTRY_FLIGHTS, "")
@@ -321,20 +405,36 @@ class SurveyFlightsPanel(QGroupBox):
                           {flights_core.normalise(f) for f in folders})
         camera, _ok = project.readEntry(PLUGIN_SCOPE, ENTRY_CAMERA, "t")
         folder, _ok = project.readEntry(PLUGIN_SCOPE, ENTRY_FOLDER, "")
-        self._set_quietly(1 if camera == "w" else 0, folder or "")
+        source, _ok = project.readEntry(
+            PLUGIN_SCOPE, ENTRY_SOURCE, survey_core.TRACKS)
+        confirmed, _ok = project.readEntry(
+            PLUGIN_SCOPE, ENTRY_CONFIRMED, "0")
+        self._default_in_use = ""
+        self._set_quietly(1 if camera == "w" else 0, folder or "", source,
+                          confirmed == "1")
         self.refresh()
 
     def reset(self):
         self._selected = None
-        self._set_quietly(0, "")
+        self._default_in_use = ""
+        self._set_quietly(0, "", survey_core.TRACKS)
         self.refresh()
 
-    def _set_quietly(self, camera_index: int, folder: str):
-        """Set camera and folder without the change signal - which would
-        save them straight back into the project half-restored."""
+    def _set_quietly(self, camera_index: int, folder: str,
+                     source: str = survey_core.TRACKS,
+                     confirmed: bool = False):
+        """Set camera, folder and source without the change signal - which
+        would save them straight back into the project half-restored."""
         blocked = self.camera_combo.blockSignals(True)
         self.camera_combo.setCurrentIndex(camera_index)
         self.camera_combo.blockSignals(blocked)
+        blocked = self.source_combo.blockSignals(True)
+        self.source_combo.setCurrentIndex(
+            max(0, self.source_combo.findData(source)))
+        self.source_combo.blockSignals(blocked)
+        blocked = self.confirmed_check.blockSignals(True)
+        self.confirmed_check.setChecked(bool(confirmed))
+        self.confirmed_check.blockSignals(blocked)
         blocked = self.folder_edit.blockSignals(True)
         self.folder_edit.setText(folder)
         self.folder_edit.blockSignals(blocked)
@@ -373,7 +473,9 @@ class CensusTableDialog(QDialog):
             "inside": "Inside", "outside": "Outside", "unplaced": "Unplaced",
             "approved": "Approved", "plot_ha": "Plot (ha)",
             "covered_ha": "Covered (ha)", "per_km2_plot": "/km² (plot)",
-            "per_km2_covered": "/km² (covered)",
+            "per_km2_covered": "/km² (covered)", "groups": "Groups",
+            "mean_group_size": "Mean group size",
+            "largest_group": "Largest group",
         }
         table = QTableWidget(len(rows), len(columns))
         table.setHorizontalHeaderLabels([

@@ -15,7 +15,16 @@ Detect, track, and geo-reference wildlife in aerial drone recordings, directly i
 - **Geo-reference everything**: detections, tracks, and SAM3 segmentations are projected onto a DEM to real-world UTM coordinates
 - **Segment by prompt**: a Segmentation tool runs SAM3 / SAM 3.1 on the extracted frames (thermal or RGB) with text or clicked point prompts, per frame or tracked across a sequence - locally through `transformers` or Meta's `sam3` package, or through the Roboflow API - and exports the masks as GeoJSON
 - **Label manually**: key-frame based labelling tool to review results on the extracted frames (thermal or RGB) and to create or correct MOT-style track annotations with species/sex/age/occlusion classes, interpolation between key frames, geo-referenced box propagation, and export back into the detection pipeline
-- **Survey analytics**: perpendicular distance sampling from detections/tracks to the flight route, per-frame camera field-of-view footprints, coverage areas, kernel-density heatmaps of animal locations, and line-transect distance-sampling density/abundance estimation with confidence intervals
+- **Know how right it was**: an accuracy report compares detections, tracks and classifications with your hand labels - precision and recall per species, the confidence worth asking for, animals split into several tracks, confusion tables for species, sex and age
+- **Review what is in doubt**: a queue of the tracks worth a human look - faint, very short, called by a narrow vote, the two cameras or the detector and the classifier disagreeing - the most doubtful first; approve, rule out or correct each with a key, and what you decide stands against every later classifier run
+- **Survey analytics**: perpendicular distance sampling from detections/tracks to the flight route, per-frame camera field-of-view footprints, coverage areas, kernel-density heatmaps of animal locations, and line-transect distance-sampling density/abundance estimation with confidence intervals - optionally with canopy cover and flight height explaining how far away an animal is seen; animals that were together are found as groups and counted as such
+- **Trends across visits**: tick the flights of every survey of an area and they are divided into visits by date - counts, densities with intervals, groups, sex and age per visit, an exact test of the change from visit to visit, and the fitted rate of change with its interval, on all the ground each visit saw or only on the ground common to all
+- **Reaction to the drone**: from every track how far the animal went while in view, how fast and where to relative to the line the drone flew - told apart from the jitter of the positions - and whether the animals of a survey moved away from the line, which would make a distance-sampling density too low
+- **Position uncertainty**: how far off the place of every detection may be - from the height of the camera above it, how far to the side it looked and the slope the animal stood on, with the accuracies of the drone's position, the camera's angle, the terrain model, the pixel and the timing set by you - and which of them matters most
+- **Grid density**: the survey's ground cut into equal cells - hexagons, squares, triangles or rectangles - and counted cell by cell against the ground the cameras actually saw: density per species, clumping, hot spots (Getis-Ord Gi\*), Moran's I and the share of cells with animals, with the environment of every cell
+- **Survey report**: what a survey's tools found in one HTML file that needs nothing else and prints - what was flown and in what weather, a map of routes and animals, counts by species, sex and age, every density with its interval and what it rests on, habitat charts, the change between visits, and the settings it was all made with; it says which results were not run and which are not of the flights it lists
+- **Environmental context**: public satellite, land-cover, terrain and weather data for the monitored area and date of a flight - NDVI, vegetation moisture, open water, snow, land cover, tree cover, topographic wetness, weather at flight time - as map layers, as attributes of every tracked animal and as habitat charts (animals against the monitored ground); no account needed
+- **Readable at every zoom**: bounding boxes with a colour per individual up close; zoomed out, pins in the colour of the species (colour-blind-safe defaults, configurable per species) that carry the animal's sex and age
 - **Map products**: georeferenced per-frame GeoTIFFs, true orthomosaics, and Airborne Light Field Sampling (ALFS) mosaics
 - **Calibration wizards**: guided workflows for camera intrinsics (single-camera SfM or stereo RGB+thermal) and per-flight positional/rotational corrections
 - **Results that carry their own meaning**: every detection has an identity the later steps refer to, so a track knows which detections it is made of and a geo-referencing failure is recorded rather than silently dropped; user-defined fields travel through the whole pipeline
@@ -36,6 +45,8 @@ Optional capabilities (GPU inference, BoxMOT trackers, camera calibration via Sf
 
 ## Quick start
 
+**No data of your own yet?** Open the dock widget and press **Download Example Flights…** at the top of the **Input** tab: tick flights of the public [BAMBI dataset](https://github.com/bambi-eco/Dataset) by their number - the list is read from the dataset's repository - and each is fetched together with its elevation model and added to the project with the Input tab filled in: go straight to step 4. A flight's published route, its hand-labelled animals and its camera correction can come along; without *Download video data* only those are fetched, for a fast overview. See [example flights](docs/installation.md#example-flights).
+
 1. Click the **BAMBI** icon in the toolbar to open the dock widget
 2. In the **Input** tab, choose **Video** or **Photo** mode and select your recordings, camera calibration, AirData flight log, DEM, target CRS, and output folder
 3. Adjust per-step settings in the **Configuration** tab (detection confidence, tracker backend, thermal colormaps, …)
@@ -49,7 +60,7 @@ Optional capabilities (GPU inference, BoxMOT trackers, camera calibration via Sf
 
 Upgrading from 5.x? Open your existing project and use **Migrate 5.x…** beside the target folder; the existing files are only read, never modified. See [Results, Flights and Export](docs/results-and-export.md).
 
-What you need as input: MP4 videos + SRT subtitle files (video mode) *or* a folder of still images (photo mode), an AirData flight log CSV, a camera calibration JSON, and a DEM. The plugin can download DEMs automatically (Austria), convert any GeoTIFF DEM, or generate a flat surface mesh for aquatic surveys, and the calibration JSON can be created with the built-in Camera Calibration Wizard.
+What you need as input: MP4 videos + SRT subtitle files (video mode) *or* a folder of still images (photo mode), an AirData flight log CSV, a camera calibration JSON, and a DEM. The plugin can download DEMs automatically - Austria's 1 m terrain model, and for anywhere else the bare ground at 15 m from Google's GEM-15 or, where that has nothing, the Copernicus surface model at 30 m - convert any GeoTIFF DEM, or generate a flat surface mesh for aquatic surveys, and the calibration JSON can be created with the built-in Camera Calibration Wizard.
 
 ## Documentation
 
@@ -57,8 +68,9 @@ What you need as input: MP4 videos + SRT subtitle files (video mode) *or* a fold
 |-------|----------|
 | [Installation & Dependencies](docs/installation.md) | Install methods, Dependency Manager, optional packages, GPU support, DJI Thermal SDK |
 | [Processing Pipeline](docs/pipeline.md) | Input modes and file formats, configuration, all processing steps, output folder structure |
-| [Results, Flights & Export](docs/results-and-export.md) | Where results are stored, migrating a 5.x project, several flights per project, the project schema (species, enums, custom fields), and the export formats |
-| [DEM Import & Conversion](docs/dem.md) | Automatic download (Austria), GeoTIFF conversion, manual DEMs, flat surface meshes for aquatic surveys |
+| [Results, Flights & Export](docs/results-and-export.md) | Where results are stored, migrating a 5.x project, several flights per project, how animals are drawn on the map (boxes, pins, species colours), the project schema (species, enums, custom fields), and the export formats |
+| [Environmental Context](docs/environment.md) | Sentinel-2 indices (NDVI, NDMI, NDWI, NDSI), ESA WorldCover land cover and tree cover, terrain wetness and weather for a flight's area and date; habitat tables and charts for the tracked animals |
+| [DEM Import & Conversion](docs/dem.md) | Automatic download (Austria; worldwide from Google's GEM-15 terrain model and the Copernicus DEM), GeoTIFF conversion, manual DEMs, flat surface meshes for aquatic surveys |
 | [Correction Wizard](docs/correction-wizard.md) | Finding per-flight positional/rotational correction factors |
 | [Camera Calibration Wizard](docs/camera-calibration.md) | Estimating camera intrinsics for single cameras (SfM) and stereo RGB+thermal setups |
 | [Custom Implementations](docs/custom-implementations.md) | Your own detector, tracker or classifier as a class in a .py file: interface, samples (YOLO, OWL, DroneMegaDetector, IoU tracker, crop and track-level classifiers), dependencies and safety |
@@ -73,6 +85,30 @@ What you need as input: MP4 videos + SRT subtitle files (video mode) *or* a fold
 - **Video mode** needs SRT subtitle files and an AirData flight log CSV; **photo mode** needs still images with EXIF timestamps and an AirData CSV
 
 ## Development
+
+### Code layout
+
+`bambi_wildlife_detection/` has three layers:
+
+- `core/` - what the steps compute and how results are stored. No QGIS and
+  no Qt in here: this is what the unit tests in `tests/` run.
+- `bambi_processing.py` - the steps as the panel runs them
+  (`BambiProcessor`), each on a worker thread (`ProcessingWorker`).
+- the panel and the tools - `bambi_dock_widget.py`, the `bambi_*` dialogs
+  and `viewer3d/`.
+
+The main panel is one widget, `BambiDockWidget`: every control is an
+attribute of it. Its code is kept by tab in `dock/` - `input_tab.py`,
+`configuration_tab.py`, `step_tabs.py`, `analytics_tab.py` and the modules
+for what the tabs share - each a class that is mixed into the dock widget;
+`dock/__init__.py` says what is where. Every step, whichever tab it is
+started from, goes through `dock.start_worker(step)` and is run by the step
+runner (`dock/step_runner.py`): one at a time, on a thread of its own.
+
+Imports inside `dock/` and `viewer3d/` reach the rest of the plugin with two
+dots (`from ..core import store`). Most of them are made inside functions,
+so a wrong one is not noticed until that function runs;
+`tests/test_relative_imports.py` follows every one of them.
 
 ### Running everything (combined coverage)
 
@@ -179,6 +215,19 @@ uploaded plugin version, using the official
 
 ```bash
 docker compose run --rm qt6-check
+```
+
+The checker finds what can be read off the source - enums, classes that
+moved. It does not find calls that only fail when they happen: `event.x()`
+in a mouse handler is an `AttributeError` at the first mouse move under
+Qt 6. `tests_qt6/` therefore imports every GUI module with `qgis.PyQt`
+standing for the real PyQt6, builds the main panel and the tools, and sends
+their widgets mouse, wheel and key events (`qgis.core` / `qgis.gui` are
+stand-ins - what needs a running QGIS stays with `tests_qgis/`):
+
+```bash
+pip install PyQt6 PyQt6-QScintilla      # next to the unit test dependencies
+bash run_qt6_tests.sh
 ```
 
 ## Citation

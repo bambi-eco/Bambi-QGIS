@@ -40,7 +40,7 @@ from qgis.PyQt.QtWidgets import (
     QSizePolicy, QScrollArea, QFrame,
 )
 
-from .gui_utils import fit_to_screen
+from .gui_utils import ClosesOnce, fit_to_screen
 from .core.labelling import track_color_rgb
 from .core.transects import (
     Transect,
@@ -50,6 +50,7 @@ from .core.transects import (
     frame_after_distance,
     path_length,
 )
+from .core import quiet
 
 #: Width of the controls next to the canvas (the scroll area adds the bar).
 _SIDE_PANEL_WIDTH = 300
@@ -332,7 +333,7 @@ class _TransectTimeline(QWidget):
 # Dialog
 # ---------------------------------------------------------------------------
 
-class TransectToolDialog(QDialog):
+class TransectToolDialog(ClosesOnce, QDialog):
     """Non-modal tool for splitting a flight into transects."""
 
     def __init__(self, iface, dock_widget=None, parent=None):
@@ -680,8 +681,8 @@ class TransectToolDialog(QDialog):
             try:
                 with open(poses_path, "r", encoding="utf-8") as fh:
                     self._images = json.load(fh).get("images", [])
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem(f"The poses file {poses_path} could not be read: no frames are shown")
         if not self._images:
             QMessageBox.warning(
                 self, "BAMBI Transect Tool",
@@ -989,8 +990,5 @@ class TransectToolDialog(QDialog):
             self._dirty = False
         return True
 
-    def closeEvent(self, event):
-        if not self._maybe_save_dirty():
-            event.ignore()
-            return
-        super().closeEvent(event)
+    def _before_closing(self) -> bool:
+        return self._maybe_save_dirty()

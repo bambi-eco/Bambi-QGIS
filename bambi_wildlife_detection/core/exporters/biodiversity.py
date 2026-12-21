@@ -1,29 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Camtrap DP and Darwin Core Archive exporters (EXCHANGE_FORMAT_PLAN.md §8.1).
-
-These are the two formats that make a BAMBI survey publishable rather than just
-portable, and they are the reason the extensible attribute model was worth
-building: both carry arbitrary observation fields natively, so a user-defined
-field reaches GBIF without anyone writing mapping code for it.
-
-**Camtrap DP** (Frictionless Data) models camera-trap surveys as deployments,
-media and observations. A drone flight maps cleanly: the flight is the
-deployment, extracted frames are media, detections are observations.
+"""Darwin Core Archive exporter, and what it shares with Camtrap DP.
 
 **Darwin Core Archive** is the GBIF publishing format: an ``occurrence.txt``
 plus ``meta.xml`` describing it. One occurrence per *track* rather than per
 detection - a track is one animal seen once, whereas emitting every detection
 would publish the same roe deer two hundred times.
 
-Both need world coordinates in latitude/longitude. The store holds them in the
+It needs world coordinates in latitude/longitude. The store holds them in the
 project CRS, so *epsg* must be given and ``pyproj`` must be available; without
 it the export refuses rather than publishing coordinates in the wrong system.
+
+The Camtrap DP exporter is in :mod:`.camtrap`; the two share how a species is
+named and how sex, age and the approval are worded.
 """
 
 import csv
-import json
 import os
-from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from . import common
@@ -56,201 +48,71 @@ def _gbif_taxon_id(taxonomy: dict) -> str:
 def _timestamp(frames: Dict[int, dict], frame: int) -> str:
     """ISO-8601 capture time of *frame*, or ``""`` when unknown.
 
-    The poses store the SRT capture time as an ISO-8601 string with its
-    timezone offset (``2023-09-20T10:00:00+02:00``); older files and the
-    tests carry epoch seconds instead. Both are accepted. The result is
-    written at second precision in the ``YYYY-MM-DDThh:mm:ss±hh:mm`` form
+    Written at second precision in the ``YYYY-MM-DDThh:mm:ss±hh:mm`` form
     Camtrap DP and Darwin Core expect - previously the ISO string was fed to
     ``float()`` and every media row silently lost its timestamp.
     """
-    value = frames.get(frame, {}).get("epoch")
-    if value in (None, ""):
-        return ""
-    try:
-        if isinstance(value, (int, float)):
-            moment = datetime.fromtimestamp(float(value), tz=timezone.utc)
-        else:
-            text = str(value).strip()
-            try:
-                moment = datetime.fromisoformat(text)
-            except ValueError:
-                moment = datetime.fromtimestamp(float(text), tz=timezone.utc)
-    except (ValueError, OSError, OverflowError):
+    moment = common.capture_time(frames.get(frame, {}).get("epoch"))
+    if moment is None:
         return ""
     # A naive timestamp is written as such rather than given a zone it
     # never had; the drone's SRT clock normally carries one.
     return moment.replace(microsecond=0).isoformat()
 
 
-def _track_summary(rows: List[dict], vocabulary: dict) -> List[dict]:
-    """One row per track: its first frame, centre position and attributes."""
+def _track_summary(rows: List[dict], animals: Dict[int, dict],
+                   vocabulary: dict) -> List[dict]:
+    """One row per tracked animal: where and when it was first seen, and
+    what is known about it.
+
+    The species and the attributes are the animal's
+    (:func:`common.animals_by_track`). They used to be those of its first
+    box - what the detector called it on one frame - so an animal the
+    classifier had named, or that had been identified by hand, was
+    published as "animal", or held back for having no species.
+    """
     summaries = []
     for track_id, points in sorted(common.tracks_of(rows).items()):
         located = [p for p in points if p.get("gx1") is not None]
-        if not located:
+        if not located or track_id not in animals:
             continue
         ordered = sorted(located, key=lambda r: r["frame"])
         first = ordered[0]
+        animal = animals[track_id]
         summaries.append({
             "track_id": track_id,
-            "species_id": first["species_id"],
-            "species": vocabulary["species"].get(first["species_id"], ""),
-            "taxonomy": vocabulary["taxonomy"].get(first["species_id"], {}),
+            "species_id": animal["species_id"],
+            "species": animal["species"],
+            "taxonomy": vocabulary["taxonomy"].get(animal["species_id"], {}),
             "frame": first["frame"],
+            "last_frame": ordered[-1]["frame"],
             "x": (first["gx1"] + first["gx2"]) / 2.0,
             "y": (first["gy1"] + first["gy2"]) / 2.0,
             "n_detections": len(ordered),
-            "attributes": common.resolve_attributes(
-                first["attributes"], vocabulary["enum_labels"]),
+            "attributes": dict(animal["attributes"]),
         })
     return summaries
 
 
-# ---------------------------------------------------------------------------
-# Camtrap DP
-# ---------------------------------------------------------------------------
+#: Darwin Core's ``sex`` and ``lifeStage`` take the plugin's own words; what
+#: is not known is left empty rather than published as "unknown".
+_KNOWN_SEX = ("female", "male")
+_KNOWN_LIFE_STAGE = ("adult", "subadult", "juvenile")
 
-def export_camtrap_dp(target_folder: str, modality: str, output_folder: str,
-                      epsg: Optional[int] = None,
-                      deployment_id: str = "",
-                      include_not_an_animal: bool = True,
-                      include_images: bool = True, log_fn=None) -> str:
-    """Write a Camtrap DP package: deployments, media, observations.
 
-    ``not-an-animal`` is kept by default and published as an observation of
-    type ``blank``: a survey record should say what was looked at and rejected,
-    not silently omit it.
+def _sex(attributes: dict) -> str:
+    value = str(attributes.get("sex") or "").strip().lower()
+    return value if value in _KNOWN_SEX else ""
 
-    *include_images* copies the frames into ``media/`` and points ``filePath``
-    there, which is what makes the package self-contained. Without it the paths
-    stay relative to the target folder, so the package only resolves next to
-    the flight it came from.
-    """
-    vocabulary = common.load_vocabulary(target_folder)
-    taxonomy = vocabulary["taxonomy"]
-    rows = common.load_detections(target_folder, modality, include_not_an_animal)
-    frames = {f["frame"]: f for f in common.load_frames(target_folder, modality)}
-    rows = common.without_duplicated(rows, frames)
-    common.ensure_folder(output_folder)
 
-    deployment_id = deployment_id or os.path.basename(
-        os.path.normpath(target_folder)) or "deployment"
+def _life_stage(attributes: dict) -> str:
+    value = str(attributes.get("age") or "").strip().lower()
+    return value if value in _KNOWN_LIFE_STAGE else ""
 
-    located = [row for row in rows if row.get("gx1") is not None]
-    lonlat = _to_wgs84(
-        [((r["gx1"] + r["gx2"]) / 2.0, (r["gy1"] + r["gy2"]) / 2.0)
-         for r in located], epsg) if located else []
-    positions = {row["detection_id"]: pair
-                 for row, pair in zip(located, lonlat)}
 
-    lons = [lon for lon, _ in lonlat] or [0.0]
-    lats = [lat for _, lat in lonlat] or [0.0]
-    timestamps = [t for t in
-                  (_timestamp(frames, f) for f in sorted(frames)) if t]
-
-    deployments = os.path.join(output_folder, "deployments.csv")
-    with open(deployments, "w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh)
-        writer.writerow([
-            "deploymentID", "locationID", "latitude", "longitude",
-            "deploymentStart", "deploymentEnd", "cameraModel",
-            "deploymentComments"])
-        writer.writerow([
-            deployment_id, deployment_id,
-            f"{sum(lats) / len(lats):.7f}", f"{sum(lons) / len(lons):.7f}",
-            timestamps[0] if timestamps else "",
-            timestamps[-1] if timestamps else "",
-            f"BAMBI drone survey ({'thermal' if modality == 't' else 'RGB'})",
-            "Aerial survey exported from the BAMBI QGIS plugin"])
-
-    used_frames = sorted({row["frame"] for row in rows})
-    used_names = [frames.get(frame, {}).get(
-        "imagefile", f"frame_{frame:06d}.jpg") for frame in used_frames]
-
-    copied = None
-    if include_images:
-        copied = common.copy_frames(target_folder, modality, used_names,
-                                    os.path.join(output_folder, "media"))
-
-    media_path = os.path.join(output_folder, "media.csv")
-    with open(media_path, "w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["mediaID", "deploymentID", "timestamp",
-                         "filePath", "fileName", "captureMethod"])
-        for frame, name in zip(used_frames, used_names):
-            # The path has to describe where the file actually is, so it
-            # follows whether the media travelled with the package.
-            path = os.path.join("media" if include_images
-                                else f"frames_{modality}", name)
-            writer.writerow([
-                f"{deployment_id}-{frame}", deployment_id,
-                _timestamp(frames, frame), path, name, "timeLapse"])
-
-    extra_names = sorted({
-        key for row in rows
-        for key in common.resolve_attributes(
-            row["attributes"], vocabulary["enum_labels"])})
-
-    observations = os.path.join(output_folder, "observations.csv")
-    with open(observations, "w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh)
-        writer.writerow([
-            "observationID", "deploymentID", "mediaID", "eventID",
-            "observationLevel", "observationType", "scientificName",
-            "vernacularName", "taxonID",
-            "count", "latitude", "longitude", "classificationProbability",
-        ] + extra_names)
-        for row in rows:
-            lon, lat = positions.get(row["detection_id"], (None, None))
-            is_blank = row["species_id"] == common.NOT_AN_ANIMAL
-            attributes = common.resolve_attributes(
-                row["attributes"], vocabulary["enum_labels"])
-            writer.writerow([
-                f"{deployment_id}-obs-{row['detection_id']}",
-                deployment_id,
-                f"{deployment_id}-{row['frame']}",
-                (f"{deployment_id}-track-{row['track_id']}"
-                 if row.get("track_id") is not None else ""),
-                "media",
-                "blank" if is_blank else "animal",
-                # scientificName only when there is one; the working label goes
-                # to vernacularName, where it belongs.
-                "" if is_blank else _scientific_name(
-                    taxonomy.get(row["species_id"], {})),
-                "" if is_blank else vocabulary["species"].get(
-                    row["species_id"], ""),
-                "" if is_blank else _gbif_taxon_id(
-                    taxonomy.get(row["species_id"], {})),
-                1,
-                f"{lat:.7f}" if lat is not None else "",
-                f"{lon:.7f}" if lon is not None else "",
-                row["confidence"],
-            ] + [attributes.get(name, "") for name in extra_names])
-
-    package = {
-        "name": deployment_id.lower().replace(" ", "-"),
-        "profile": "https://raw.githubusercontent.com/tdwg/camtrap-dp/1.0/camtrap-dp-profile.json",
-        "created": datetime.now(timezone.utc).isoformat(),
-        "title": f"BAMBI aerial survey - {deployment_id}",
-        "sources": [{"title": "BAMBI QGIS plugin"}],
-        "resources": [
-            {"name": "deployments", "path": "deployments.csv",
-             "profile": "tabular-data-resource"},
-            {"name": "media", "path": "media.csv",
-             "profile": "tabular-data-resource"},
-            {"name": "observations", "path": "observations.csv",
-             "profile": "tabular-data-resource"},
-        ],
-    }
-    package_path = os.path.join(output_folder, "datapackage.json")
-    with open(package_path, "w", encoding="utf-8") as fh:
-        json.dump(package, fh, indent=2)
-
-    if log_fn:
-        log_fn(f"Camtrap DP: {len(rows)} observation(s) → {output_folder}")
-        for line in common.describe_copy(copied) if copied else []:
-            log_fn(f"Camtrap DP: {line}")
-    return output_folder
+def _approved(attributes: dict) -> bool:
+    """Whether a person has confirmed what is said about the animal."""
+    return attributes.get("approved") in (True, 1, "true", "True", "yes")
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +125,7 @@ DWC_TERMS = [
     "taxonRank", "taxonID", "individualCount", "eventDate",
     "decimalLatitude", "decimalLongitude", "geodeticDatum",
     "coordinateUncertaintyInMeters", "samplingProtocol", "occurrenceRemarks",
-    "identificationVerificationStatus",
+    "identificationVerificationStatus", "sex", "lifeStage",
 ]
 
 #: A GBIF taxon key resolves against the backbone exactly, instead of leaving
@@ -291,10 +153,10 @@ def export_darwin_core(target_folder: str, modality: str, output_folder: str,
     technicality.
     """
     vocabulary = common.load_vocabulary(target_folder)
-    rows = common.load_detections(
-        target_folder, modality, include_not_an_animal=False)
+    rows, animals = common.load_export_rows(
+        target_folder, modality, vocabulary, include_not_an_animal=False)
     frames = {f["frame"]: f for f in common.load_frames(target_folder, modality)}
-    summaries = _track_summary(rows, vocabulary)
+    summaries = _track_summary(rows, animals, vocabulary)
 
     # A base class is not a taxon, and neither is a species whose scientific
     # name has not been filled in - `name` is the working label ("roe deer"),
@@ -325,9 +187,11 @@ def export_darwin_core(target_folder: str, modality: str, output_folder: str,
         writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
         writer.writerow(DWC_TERMS)
         for summary, (lon, lat) in zip(named, lonlat):
+            attributes = summary["attributes"]
+            # sex, age and the approval have terms of their own
             remarks = ", ".join(
-                f"{key}={value}" for key, value in
-                sorted(summary["attributes"].items()))
+                f"{key}={value}" for key, value in sorted(attributes.items())
+                if key not in ("sex", "age", "approved"))
             taxonomy = summary["taxonomy"]
             gbif_key = taxonomy.get("gbif_taxon_key")
             writer.writerow([
@@ -343,7 +207,10 @@ def export_darwin_core(target_folder: str, modality: str, output_folder: str,
                 coordinate_uncertainty,
                 "aerial drone survey (BAMBI)",
                 remarks,
-                "unverified",
+                # approved by hand in the inventory or the labelling tool
+                "verified" if _approved(attributes) else "unverified",
+                _sex(attributes),
+                _life_stage(attributes),
             ])
 
     meta_path = os.path.join(output_folder, "meta.xml")

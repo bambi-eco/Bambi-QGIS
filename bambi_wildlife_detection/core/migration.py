@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """One-shot import of a 5.x target folder into the 6.0 store.
 
-Implements EXCHANGE_FORMAT_PLAN.md §9. Reads the legacy text/JSON outputs and
+Reads the legacy text/JSON outputs and
 writes the equivalent rows into ``project.gpkg`` and the per-stage files. The
 legacy files are never modified - migration is additive, so a failed or
 half-finished run can simply be deleted and retried.
@@ -9,12 +9,12 @@ half-finished run can simply be deleted and retried.
 Two things happen here for the last time, and nowhere else in the codebase:
 
 * **The detection↔track linkage is recovered by matching coordinates.** That is
-  the very defect 6.0 removes (§1.2a), but a 5.x project holds no other record
+  the very defect 6.0 removes, but a 5.x project holds no other record
   of it. Unlike ``core/track_export.py``, a failed match costs one detection its
   track membership instead of discarding the whole frame.
 * **The species→class-id mapping is derived.** ``species_class_ids()`` computes
   it alphabetically on every export; migration reproduces that once, freezes it
-  into the ``species`` table and never derives it again (§1.3).
+  into the ``species`` table and never derives it again.
 
 The ambiguity of legacy ``class_id 0`` - "animal" to the detector, "unknown" to
 the labelling tool - is resolved by which side of ``DETECTIONS_MARKER`` a row
@@ -86,15 +86,75 @@ def is_migrated(target_folder: str) -> bool:
     return bool(existing_stores(target_folder))
 
 
+#: What a migration adds to in ``project.gpkg``, and so could collide with.
+_VOCABULARY = ("species", "enums", "enum_values", "field_schema",
+               "detection_sources", "class_mapping")
+
+#: The contents of those tables in a store nothing has been done to yet.
+_PRISTINE_VOCABULARY: Optional[dict] = None
+
+
+def _vocabulary(conn) -> dict:
+    return {table: sorted(tuple(row) for row in conn.execute(
+        f"SELECT * FROM {table}"))  # nosec B608 - fixed table names
+        for table in _VOCABULARY}
+
+
+def _pristine_vocabulary() -> dict:
+    """The vocabulary a new ``project.gpkg`` starts with."""
+    global _PRISTINE_VOCABULARY
+    if _PRISTINE_VOCABULARY is None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            conn = store.open_store(
+                os.path.join(folder, "project.gpkg"), store.PROJECT)
+            try:
+                _PRISTINE_VOCABULARY = _vocabulary(conn)
+            finally:
+                conn.close()
+    return _PRISTINE_VOCABULARY
+
+
+def holds_only_settings(target_folder: str) -> bool:
+    """True when ``project.gpkg`` holds a flight's settings and nothing else:
+    no detection source, and the species, value lists and fields every new
+    store starts with.
+
+    That file is where a flight keeps its configuration, so it appears as
+    soon as the folder is a flight's - when the QGIS project is saved, when
+    a project from an earlier version is opened. It then counted as "this
+    folder has been migrated": *Migrate 5.x...* disappeared and the migration
+    refused to run, although not one result had been imported.
+
+    Everything a migration writes to ``project.gpkg`` it adds beside what is
+    there, which is safe exactly as long as nothing of its kind is there
+    yet. A store that cannot be read is not "only settings".
+    """
+    path = store.project_path(target_folder)
+    if not os.path.isfile(path):
+        return False
+    try:
+        conn = store.open_store(path, store.PROJECT)
+        try:
+            return _vocabulary(conn) == _pristine_vocabulary()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - unreadable: not something to add to
+        return False
+
+
 def existing_stores(target_folder: str) -> List[str]:
-    """Names of the 6.0 store files already present, if any.
+    """Names of the 6.0 store files that already hold results, if any.
 
     Used to refuse a migration that would duplicate live data - the store may
     have been written by the pipeline itself rather than by an earlier
-    migration.
+    migration. A ``project.gpkg`` with nothing but the flight's settings in
+    it is not one of them (:func:`holds_only_settings`).
     """
     found = []
-    if os.path.isfile(store.project_path(target_folder)):
+    if os.path.isfile(store.project_path(target_folder)) and \
+            not holds_only_settings(target_folder):
         found.append("project.gpkg")
     for modality in store.MODALITIES:
         for kind in store.STAGE_KINDS:
@@ -165,7 +225,7 @@ def read_legacy_georeferenced(path: str) -> List[dict]:
 
     ``core/pipeline_outputs.load_georef_detections_by_frame`` drops rows with a
     negative corner; migration keeps them so they can become ``georef_failures``
-    instead of vanishing (§9).
+    instead of vanishing.
     """
     rows: List[dict] = []
     if not os.path.isfile(path):
@@ -223,7 +283,7 @@ def read_legacy_tracks(path: str) -> List[dict]:
 
 
 def read_legacy_pixel_tracks(path: str) -> List[dict]:
-    """Parse ``tracks_pixel.csv`` - the preferred linkage source (§9)."""
+    """Parse ``tracks_pixel.csv`` - the preferred linkage source."""
     rows: List[dict] = []
     if not os.path.isfile(path):
         return rows
@@ -361,7 +421,7 @@ def migrate_vocabulary(project, target_folder: str,
         name = (field.get("name") or "").strip()
         if not name:
             continue
-        # 5.x scopes: "track" stays, "keyframe" becomes per-detection (§5).
+        # 5.x scopes: "track" stays, "keyframe" becomes per-detection.
         scope = "detection" if field.get("scope") == "keyframe" else "track"
         project.execute(
             "INSERT OR IGNORE INTO field_schema (name, type, scope) "
@@ -427,7 +487,7 @@ def migrate_detections(target_folder: str, modality: str, project,
     if label_rows:
         manual_source = _ensure_source(project, "manual")
         # Below the marker, class 0 is the labelling tool's "unknown", not the
-        # detector's "animal" - the one place that distinction survives (§1.3).
+        # detector's "animal" - the one place that distinction survives.
         _seed_class_mapping(project, manual_source,
                             [r["class_id"] for r in label_rows],
                             zero_species=-1)
@@ -543,7 +603,7 @@ def migrate_tracks(target_folder: str, modality: str,
                    pixel_index: Dict[tuple, int],
                    geo_index: Dict[tuple, int],
                    report: MigrationReport) -> None:
-    """Import tracks, preferring ``tracks_pixel.csv`` for the linkage (§9)."""
+    """Import tracks, preferring ``tracks_pixel.csv`` for the linkage."""
     folder = legacy_folder(target_folder, "tracks", modality)
     pixel_rows = read_legacy_pixel_tracks(
         os.path.join(folder, "tracks_pixel.csv"))
@@ -584,7 +644,7 @@ def migrate_tracks(target_folder: str, modality: str,
                 detection_id = index.get(key)
                 if detection_id is None:
                     # One detection loses its membership - not, as in 5.x, the
-                    # whole frame (§9).
+                    # whole frame.
                     unmatched += 1
                     continue
                 conn.execute(
@@ -635,7 +695,7 @@ def _resolve_enum_value(project, enum_name: str, label: str,
     """Map a legacy label string onto a ``value_id``, appending if unknown.
 
     Unmatched values are added rather than dropped, so hand-edited or older
-    files keep their data (§9).
+    files keep their data.
     """
     row = project.execute(
         "SELECT enum_id FROM enums WHERE name = ?", (enum_name,)).fetchone()

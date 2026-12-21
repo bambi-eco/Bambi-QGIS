@@ -179,6 +179,24 @@ class TestLayerSync:
         assert layer.featureCount() == 3
         assert sorted(f["confidence"] for f in layer.getFeatures()) == [0.6, 0.8, 0.9]
 
+    def test_a_box_classified_since_leaves_the_map_too(self, flight, mapped):
+        """The polygon says class 0; the store calls the box species 5 by
+        now. Going by class, its polygon stayed on the map."""
+        layer = mapped["detections"]
+        stored = track_store.load_detections(flight, "t")
+        ids = [d["detection_id"] for d in stored]
+        # As the dock builds the layer: det_id is the store's id.
+        id_of = {round(d["confidence"], 4): d["detection_id"] for d in stored}
+        column = layer.fields().indexOf("det_id")
+        layer.dataProvider().changeAttributeValues({
+            f.id(): {column: id_of[round(f["confidence"], 4)]}
+            for f in layer.getFeatures()})
+
+        removed = bambi_layer_sync.remove_detection(
+            flight, "t", ids[1], frame=1, confidence=0.7, class_id=5)
+        assert removed == 1
+        assert sorted(f["confidence"] for f in layer.getFeatures()) == [0.6, 0.8, 0.9]
+
     def test_other_cameras_and_folders_are_left_alone(self, flight, mapped):
         layer = mapped["detections"]
         assert bambi_layer_sync.remove_detection(
@@ -393,3 +411,255 @@ class TestInventoryDialogFollows:
         assert ticked["1"] == Qt.CheckState.Unchecked
         assert recorded == []
         assert "1 of 2 approved" in dialog.summary.text()
+
+
+# ---------------------------------------------------------------------------
+# Which box a click on the map means
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def look_alikes(tmp_path):
+    """Two animals side by side on one frame: the same class, the same
+    confidence - and a track each."""
+    root = str(tmp_path)
+    detection_store.record_detections(root, "t", [
+        {"frame": 3, "x1": 10.0, "y1": 20.0, "x2": 30.0, "y2": 40.0,
+         "confidence": 0.8712, "source_class": "0"},
+        {"frame": 3, "x1": 60.0, "y1": 20.0, "x2": 80.0, "y2": 40.0,
+         "confidence": 0.8712, "source_class": "0"},
+    ])
+    first, second = sorted(
+        d["detection_id"] for d in track_store.load_detections(root, "t"))
+    track_store.record_tracks(root, "t", [
+        {"track_id": 1, "detection_id": first},
+        {"track_id": 2, "detection_id": second},
+    ])
+    return root, first, second
+
+
+def _detection_feature(det_id, frame=3, confidence=0.8712, class_id=0):
+    layer = QgsVectorLayer("Polygon?crs=EPSG:32633", "Detections", "memory")
+    layer.dataProvider().addAttributes([
+        QgsField("det_id", QVariant.Int), QgsField("frame", QVariant.Int),
+        QgsField("confidence", QVariant.Double),
+        QgsField("class_id", QVariant.Int)])
+    layer.updateFields()
+    feature = QgsFeature(layer.fields())
+    feature.setAttributes([det_id, frame, confidence, class_id])
+    return feature
+
+
+def test_a_click_opens_the_box_that_was_clicked(iface, look_alikes,
+                                                monkeypatch):
+    """The inspector went by class and confidence, so both look-alikes
+    were "the clicked box" and the track shown - and offered for deletion -
+    was the first one's, whichever was clicked."""
+    from bambi_wildlife_detection import bambi_click_tool
+
+    root, _first, second = look_alikes
+    shown = {}
+
+    class Viewer:
+        def show_detection(self, title, green, blue, **details):
+            shown.update(details, green=green, blue=blue)
+
+    monkeypatch.setattr(bambi_click_tool.FeatureViewerDialog, "get_instance",
+                        classmethod(lambda cls, *a, **k: Viewer()))
+    tool = bambi_click_tool.BambiClickTool(iface)
+    tool._handle_detection_click(
+        _detection_feature(second), root, "t", "", "")
+
+    assert shown["detection_ids"] == [second]
+    assert shown["track_id"] == review.track_of_detection(root, "t", second)
+    assert len(shown["green"]) == 1 and len(shown["blue"]) == 1
+    assert shown["green"][0][0] == 60.0          # the second box
+
+
+# ---------------------------------------------------------------------------
+# Merging label tracks that overlap in time
+# ---------------------------------------------------------------------------
+
+class _Tracks:
+    def __init__(self, *tracks):
+        self.tracks = {track.track_id: track for track in tracks}
+
+
+def _label_track(track_id, frames):
+    from bambi_wildlife_detection.core.labelling import LabelTrack
+
+    track = LabelTrack(track_id)
+    for frame in frames:
+        track.set_keyframe(frame, (frame, frame, frame + 10, frame + 10))
+    return track
+
+
+def _merge_tool(*tracks):
+    from bambi_wildlife_detection import bambi_labelling_tool
+
+    cls = next(value for name, value in vars(bambi_labelling_tool).items()
+               if isinstance(value, type)
+               and hasattr(value, "_confirm_overlapping_merge"))
+    tool = cls.__new__(cls)
+    tool._store = _Tracks(*tracks)
+    return tool
+
+
+def test_merging_two_animals_side_by_side_asks_first(monkeypatch):
+    """The merge took its key frames from both tracks in turn and said
+    nothing: one track jumping between two animals."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+
+    asked = []
+
+    def warning(_parent, title, text, *_buttons):
+        asked.append((title, text))
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    tool = _merge_tool(_label_track(1, [0, 10, 20]),
+                       _label_track(2, [5, 15, 25]))
+
+    assert tool._confirm_overlapping_merge([1, 2]) is False
+    (title, text), = asked
+    assert "overlap" in title
+    assert "16 frame(s)" in text and "between frame 5 and 20" in text
+    assert "L1 and L2" in text and "different animals" in text
+
+    monkeypatch.setattr(QMessageBox, "warning",
+                        lambda *a: QMessageBox.StandardButton.Yes)
+    assert tool._confirm_overlapping_merge([1, 2]) is True
+
+
+def test_merging_tracks_that_follow_each_other_asks_nothing(monkeypatch):
+    from qgis.PyQt.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        lambda *a: pytest.fail("there is nothing to warn about"))
+    tool = _merge_tool(_label_track(1, [0, 10]), _label_track(2, [30, 40]))
+    assert tool._confirm_overlapping_merge([1, 2]) is True
+
+
+# ---------------------------------------------------------------------------
+# Labels that could not be saved are not closed away
+# ---------------------------------------------------------------------------
+
+class _UnwritableStore:
+    """A label store whose file cannot be written just now."""
+
+    def __init__(self):
+        self.tracks = {1: object()}
+        self.json_path = "labels.json"
+        self.saves = 0
+        self.broken = True
+
+    def save(self):
+        self.saves += 1
+        if self.broken:
+            raise OSError("database is locked")
+
+
+@pytest.fixture
+def unsaved(iface, dock, monkeypatch):
+    """The labelling tool with changes it cannot save; what it shows and
+    asks is collected, and "Save" is the answer to its question."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+
+    from bambi_wildlife_detection.bambi_labelling_tool import (
+        LabellingToolDialog)
+
+    said = {"warned": [], "asked": 0, "answer": QMessageBox.StandardButton.Save}
+    monkeypatch.setattr(QMessageBox, "warning",
+                        lambda *args, **kwargs: said["warned"].append(args[2]))
+
+    def question(*_args, **_kwargs):
+        said["asked"] += 1
+        return said["answer"]
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    tool = LabellingToolDialog(iface, dock)
+    tool.autosave_check.setChecked(False)
+    tool._store = _UnwritableStore()
+    tool._dirty = True
+    yield tool, said
+    tool._dirty = False
+    tool._store = None
+    tool.close()
+    tool.deleteLater()
+
+
+def test_a_failed_save_does_not_count_as_saved(unsaved):
+    """"Could not save labels" - and the window closed on them."""
+    tool, said = unsaved
+
+    assert tool._maybe_save_dirty() is False
+    assert tool._dirty is True
+    assert any("Could not save labels" in text for text in said["warned"])
+
+
+def test_the_tool_stays_open_when_the_labels_cannot_be_saved(unsaved):
+    from qgis.PyQt.QtGui import QCloseEvent
+
+    tool, _said = unsaved
+    event = QCloseEvent()
+    tool.closeEvent(event)
+
+    assert not event.isAccepted()
+    assert tool._dirty is True
+
+
+def test_it_closes_once_they_are_saved(unsaved):
+    from qgis.PyQt.QtGui import QCloseEvent
+
+    tool, _said = unsaved
+    tool._store.broken = False
+    event = QCloseEvent()
+    tool.closeEvent(event)
+
+    assert event.isAccepted()
+    assert tool._dirty is False
+
+
+def test_another_camera_is_not_loaded_over_unsaved_labels(unsaved,
+                                                          monkeypatch):
+    tool, _said = unsaved
+    loaded = []
+    monkeypatch.setattr(type(tool), "_load_modality",
+                        lambda self: loaded.append(True))
+    tool._target_folder = "/some/flight"
+    tool._updating_ui = False
+
+    tool._on_modality_changed()
+
+    assert loaded == []
+
+
+def test_a_failed_autosave_keeps_it_open_without_asking(unsaved):
+    """Autosave is the silent mode: its failure is said once, and nothing
+    is asked - "Save" could only fail the same way."""
+    tool, said = unsaved
+    tool.autosave_check.blockSignals(True)
+    tool.autosave_check.setChecked(True)
+    tool.autosave_check.blockSignals(False)
+
+    assert tool._maybe_save_dirty() is False
+    assert said["asked"] == 0
+    assert len(said["warned"]) == 1 and "Autosave failed" in said["warned"][0]
+    assert not tool.autosave_check.isChecked()      # switched itself off
+
+
+def test_discarding_is_still_possible(unsaved, monkeypatch):
+    """The way out when the labels really cannot be saved."""
+    from qgis.PyQt.QtWidgets import QMessageBox
+
+    tool, said = unsaved
+    said["answer"] = QMessageBox.StandardButton.Discard
+    tool._store.load = lambda: None
+    tool._store.schema_defined = True
+    for name in ("_rebuild_custom_field_widgets", "_refresh_track_list",
+                 "_render_frame"):
+        monkeypatch.setattr(type(tool), name, lambda self: None)
+
+    assert tool._maybe_save_dirty() is True
+    assert tool._dirty is False
+    assert tool._store.saves == 0

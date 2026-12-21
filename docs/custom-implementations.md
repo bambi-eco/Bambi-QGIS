@@ -1,7 +1,10 @@
 # Custom Implementations
 
-Detection, tracking and every classification stage can be replaced by your own
-code (since 9.0.0). A custom implementation is **one `.py` file with a class**
+Detection, tracking, the embedding model and every classification stage can be
+replaced by your own code (since 9.0.0; the embedding model since 9.1.0).
+Detections or tracks made by another tool can be imported with it, and
+detections, tracks and segmentation masks exported in a format of your own
+(9.1.0). A custom implementation is **one `.py` file with a class**
 that follows a small interface; the plugin loads it, hands it frames,
 detections or crops, checks what it returns and keeps doing everything else -
 frame selection, storage, geo-referencing, voting, class mapping, layers and
@@ -11,11 +14,14 @@ exports.
 |---|---|---|
 | Detection (A1) | Ultralytics YOLO | "image → boxes" |
 | Tracking (A2) | built-in / BoxMOT / geo-referenced trackers | "detections → tracks" |
+| Embeddings (C1) | DINOv3 | "cut-out animals → vectors" |
 | Classification (C2-C5) | triplet-net heads on DINOv3 embeddings | "frames of an animal → class" |
+| Export | COCO, YOLO, MOT, GeoJSON, Camtrap DP, … | "detections, tracks and masks → your files" |
+| Import (in place of A1 / A2) | the TRex tracklet import | "another tool's file → boxes, with or without tracks" |
 
 ## Getting started
 
-1. **Configuration → Detection → Download sample implementations…** saves
+1. **Configuration → Project → Download sample implementations…** saves
    ready-to-edit files into a folder of your choice:
 
    | File | What it is |
@@ -24,6 +30,9 @@ exports.
    | `detector_owl.py` | Microsoft's Overhead Wildlife Locator (MegaDetector-Overhead); locates points, turned into boxes of a size you set |
    | `detector_dronemegadetector.py` | DroneMegaDetector (RF-DETR; person / animal / vehicle), with tiling for large frames |
    | `tracker_iou.py` | a small greedy IoU tracker, no extra packages |
+   | `embedder_colour_histogram.py` | the smallest embedding model - a colour histogram per crop, no extra packages - with a torchvision ResNet as an example in its header |
+   | `exporter_csv.py` | exports detections, tracks and segmentation masks as CSV / JSON, no extra packages |
+   | `importer_csv.py` | imports detections or tracks from a CSV file, no extra packages |
    | `classifier_embeddings_head.py` | the built-in kind of classifier: a TorchScript head on the DINOv3 embeddings |
    | `classifier_crops_torchscript.py` | an image classifier working on the cut-out boxes, no embeddings needed |
    | `classifier_track_level.py` | decides once per animal instead of per frame; runs without any model file |
@@ -34,13 +43,22 @@ exports.
 2. Copy one, adapt it, and select it:
    - **Detection**: *Configuration → Detection → Custom detector*, per camera.
    - **Tracking**: *Configuration → Tracking → Custom tracker*.
+   - **Embeddings**: *Configuration → Classification → Custom embedding
+     model*.
+   - **Export**: choose the format **Custom exporter…** under *Processing →
+     Export* (one flight) or *Survey Analytics → Export* (several flights
+     with splits); the file is picked in the **Custom exporter** box of
+     *Processing → Export*.
+   - **Import**: *Configuration → Tracking → Custom import*, with the file
+     or folder to read as **Source**, then **Import now**.
    - **Classification**: in the model table of *Configuration →
      Classification* choose **Custom implementation…** as the model of a
      task, then **…** to pick the file. For sex and age the same entry is
      available per species (**Species…**).
 3. Press **Check**: it tests the implementation step by step and lists
    what happens in a log below the button - the required packages, the
-   import, `setup()`, and for a detector a test run on an empty image - and
+   import, `setup()`, for a detector a test run on an empty image and for an
+   embedder one on two black crops - and
    then what the class declares. It runs in the background, so QGIS stays
    usable while a model loads or is downloaded (the button counts the
    seconds; **Stop waiting** gives up on it). The log can be selected and
@@ -249,6 +267,132 @@ interpolated boxes are not detections). Two things decide it:
 - the **Interpolate gaps in the tracks** tick box of the Custom tracker box
   switches it on or off where it is applicable.
 
+### Exporter
+
+An exporter writes the detections, tracks and segmentation masks of a flight
+in a format of your own. The plugin reads the store and hands everything
+over as plain Python - species and enum values as names, never ids - and the
+class writes its files:
+
+```python
+class MyExporter:
+    def setup(self, context):
+        return {"name": "My format"}
+
+    def run(self, data, output):
+        # output: a folder that exists and is yours to fill
+        for detection in data["detections"]:
+            ...
+```
+
+| `data[...]` | |
+|---|---|
+| `flight` | `name`, `folder`, `camera` (`"thermal"` / `"rgb"`), `crs` (`"EPSG:32633"` or `None`) |
+| `frames` | per extracted frame: `index`, `file`, `path`, `timestamp`, `duplicated` |
+| `frame_size` | `(width, height)`, or `None` when it could not be read |
+| `species` | the species names that occur |
+| `detections` | `detection_id`, `frame`, `box` = `(x1, y1, x2, y2)` in pixels, `confidence`, `species`, `track_id` (or `None`), `attributes` (sex, age, approved, custom fields), `world` = the box corners `(x1, y1, z1, x2, y2, z2)` in the project CRS, `lonlat` = `(lon, lat)` of its centre |
+| `tracks` | `track_id`, `species`, `attributes`, `detection_ids` (in frame order), `first_frame`, `last_frame` |
+| `segmentations` | `segment_id`, `detection_id` (or `None`), `frame`, `polygon` (rings of `[x, y]` in pixels), `world` (the same in the project CRS), `lonlat` (in WGS84), `attributes` |
+| `options` | `include_images`, `include_not_an_animal` - the export's tick boxes |
+
+- `world` and `lonlat` are `None` for what has not been geo-referenced;
+  `lonlat` also needs the target CRS to be set.
+- **What is in `data` follows the export**, as for every format: detections
+  labelled `not-an-animal` only when the box is ticked, and - in a survey
+  with *Only animals confirmed by the other camera* - only the boxes, tracks
+  and masks of confirmed animals. A mask of a detection that is not exported
+  is left out with it.
+- **Images** are the exporter's business: `options["include_images"]` says
+  whether they are wanted, `frame["path"]` where each one is.
+- **Several flights:** in *Survey Analytics → Export* the exporter runs once
+  per flight, into `<dataset>/<split>/<flight>/`; `splits.json` and
+  `dataset.json` are written by the plugin.
+- The segmentation tool keeps its own GeoJSON export; a custom exporter gets
+  the masks of the flight's camera with everything else.
+
+### Importer
+
+An importer reads detections - or whole tracks - that another tool made,
+from whatever that tool wrote. It is to any format what the TRex tracklet
+import is to TRex:
+
+```python
+class MyImporter:
+    def setup(self, context):
+        return {"space": "frames"}         # or "raw": see below
+
+    def run(self, source, frames):
+        # source: the file or folder chosen as "Source"
+        # frames: the extracted frames (index, path, timestamp, pose)
+        return [{"frame": 12, "x1": 100, "y1": 80, "x2": 140, "y2": 130,
+                 "confidence": 0.9, "class": "roe deer", "track_id": 3},
+                ...]
+```
+
+- **A row** is a dict as above, or a tuple `(frame, x1, y1, x2, y2,
+  confidence, class, track_id)` with the last three optional. `frame` is the
+  index of the extracted frame; `frames` is there to translate a tool's own
+  frame names or times into indices. Defaults: confidence 1, class
+  `"animal"`, no track.
+- **Tracks or detections.** With a `track_id` on any row the tracks are
+  imported too and become the flight's tracks, as a tracker's would (a box
+  without one stays a box of no track). Without any, only detections are
+  imported and *Track Animals* can run on them with any tracker.
+- **Pixels.** By default the boxes are in the pixels of the extracted frames.
+  A tool that worked on the raw video returns `{"space": "raw"}` from `setup`
+  and `{"detections": rows, "raw_size": (width, height)}` from `run`; the
+  plugin undistorts the boxes with the camera's calibration (and the square
+  crop, unless the aspect ratio is preserved), as it does for TRex.
+- **What the plugin does with them.** The boxes are stored under a source of
+  their own, so a later detector run does not remove them - and an import
+  does not remove the detector's boxes: use one or the other for a camera, or
+  both knowingly. Importing again replaces the earlier import. The boxes are
+  then placed on the ground by *Geo-Reference Detections*, which the import
+  runs itself, so imported animals are on the map and counted by every survey
+  tool.
+- **Left out, and said in the log:** boxes on frames that were not extracted,
+  boxes without area, and boxes on duplicated (frozen) thermal frames.
+- **Species.** A class named exactly as a species of the project (whatever
+  its case) is that species. Any other class is `animal` until it is mapped
+  with **Edit Class Mapping…**.
+- The import works on the camera of the *Track* step and needs the frames
+  extracted and the DEM set.
+
+### Embedder
+
+An embedder turns each cut-out animal into the vector the classifiers read -
+step C1, in place of DINOv3:
+
+```python
+class MyEmbedder:
+    def setup(self, context):
+        return {"dim": 768,            # width of the vectors (optional)
+                "batch_size": 32}      # crops per call (optional)
+
+    def run(self, crops, items):
+        # crops: list of H x W x 3 RGB uint8 arrays
+        return vectors                 # (N, D) array, one row per crop
+```
+
+- **Crops** are cut as the Classification tab says - crop size, padding,
+  letterbox and **Projection** - and arrive in batches of `batch_size`
+  (default: the tab's batch size). `items` holds one dict per crop with
+  `detection_id`, `track_id`, `frame` and `box` (the pixel box).
+- **Vectors**: an `(N, D)` NumPy array or torch tensor, every row finite and
+  of the same width. Without `dim` the plugin finds the width out with one
+  black crop before the run.
+- **Storage** is DINOv3's: per frame, resumable, only what is missing is
+  computed. The run is recorded under the file's name, class and hash, so a
+  changed file starts a new run instead of mixing two models' vectors.
+- **The classifiers have to match.** The published classifiers were trained
+  on DINOv3 vectors and are refused on anything else. With a custom embedder
+  every task needs a classifier trained on its vectors: a TorchScript model
+  file, or a custom classifier with `"input": "embeddings"`.
+- A *matched* classifier gets the thermal and the RGB vector of an animal
+  concatenated, as with DINOv3; the embedder itself sees one camera at a
+  time (`context.camera`).
+
 ### Classifier
 
 `setup` **must** say what the classifier reads and what it decides:
@@ -310,5 +454,6 @@ camera of that frame).
 The plugin validates what comes back and names the file in the message: a box
 with a non-numeric coordinate, a result count that differs from the number of
 rows, a class index outside the class names, a probability outside 0-1 or not
-finite, a track id for a detection that was not passed in. Any exception in
+finite, embedding vectors of differing width or with NaN, an imported row without a
+frame or a coordinate, a track id for a detection that was not passed in. Any exception in
 your code stops the step with the exception's text.

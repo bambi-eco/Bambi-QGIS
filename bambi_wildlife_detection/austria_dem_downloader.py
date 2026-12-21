@@ -29,6 +29,7 @@ from typing import Optional, Tuple, List, Callable
 import numpy as np
 
 from qgis.PyQt.QtCore import QObject, pyqtSignal
+from .core import quiet
 
 # Setup logging
 logger = logging.getLogger(__name__)
@@ -69,6 +70,29 @@ EPSG_TO_PROJ4 = {
     "EPSG:32633": "+proj=utm +zone=33 +datum=WGS84 +units=m +no_defs",
     "EPSG:32634": "+proj=utm +zone=34 +datum=WGS84 +units=m +no_defs",
 }
+
+
+def snap_bounds_outward(bounds, origin, resolution):
+    """*bounds* ``(min_x, min_y, max_x, max_y)`` widened to whole cells of the
+    grid that has a corner at *origin* ``(x, y)`` and cells of *resolution*
+    ``(width, height)``.
+
+    Reading a mosaic by bounds that lie on the tiles' own cell edges copies
+    their cells as they are; bounds in between would resample every one of
+    them by a fraction of a cell.
+    """
+    import math
+
+    min_x, min_y, max_x, max_y = bounds
+    origin_x, origin_y = origin
+    width, height = abs(resolution[0]), abs(resolution[1])
+    tolerance = 1e-9        # a bound on an edge stays on that edge
+    return (
+        origin_x + math.floor((min_x - origin_x) / width + tolerance) * width,
+        origin_y + math.floor((min_y - origin_y) / height + tolerance) * height,
+        origin_x + math.ceil((max_x - origin_x) / width - tolerance) * width,
+        origin_y + math.ceil((max_y - origin_y) / height - tolerance) * height,
+    )
 
 
 def get_proj4_for_crs(crs_str: str) -> str:
@@ -358,6 +382,8 @@ class BEVDownloader:
         self.log_callback = log_callback
         self.progress_callback = progress_callback
         self._cancelled = False
+        #: how a broken connection is waited out before it is tried again
+        self._wait = None           # None: time.sleep
 
         try:
             import requests
@@ -389,25 +415,43 @@ class BEVDownloader:
 
     def download_tile(self, tile_name: str, force: bool = False,
                       tile_progress_callback: Optional[Callable[[int], None]] = None) -> Optional[Path]:
-        """Download a single tile.
+        """Download a single tile: whole and checked, or not at all.
+
+        A tile comes in under ``<tile>.tif.part`` and gets its name in the
+        cache only when it is as long as the server announced and a GeoTIFF
+        whose contents all lie within the file (``core.checked_download``).
+        What a cancelled or broken download left is continued by the next
+        one. A tile already in the cache is checked the same way before it
+        is used: what an interrupted download of an earlier version left
+        under a tile's name is fetched again instead of being used.
 
         :param tile_name: Name of the tile to download
         :param force: If True, re-download even if cached
         :param tile_progress_callback: Optional callback for reporting progress (0-100) during this tile's download
-        :return: Path to the downloaded tile, or None if failed
+        :return: Path to the tile, or None when it does not exist (the area
+            is not covered) or the download was cancelled
+        :raises DownloadError: the tile exists and could not be fetched
         """
+        from .core import checked_download as cd
+
         if self._cancelled:
             return None
 
         cache_path = self._get_cache_path(tile_name)
 
         if cache_path.exists() and not force:
-            self._log(f"Using cached: {tile_name}")
-            if tile_progress_callback:
-                tile_progress_callback(100)
-            return cache_path
+            problem = cd.tiff_problem(str(cache_path))
+            if problem is None:
+                self._log(f"Using cached: {tile_name}")
+                if tile_progress_callback:
+                    tile_progress_callback(100)
+                return cache_path
+            self._log(f"The cached {tile_name} cannot be used - {problem} - "
+                      "and is downloaded again")
+            cache_path.unlink()
 
         urls = self.tile_calculator.get_download_urls(tile_name)
+        wrong = None
 
         for url in urls:
             if self._cancelled:
@@ -417,56 +461,41 @@ class BEVDownloader:
             logger.debug(f"  URL: {url}")
 
             try:
-                response = self.session.get(url, stream=True, timeout=600)
-
-                if response.status_code == 404:
-                    logger.debug(f"  Not found at this URL ({url}), trying next...")
-                    continue
-
-                response.raise_for_status()
-
-                total_size = int(response.headers.get('content-length', 0))
-                if total_size > 0:
-                    size_mb = total_size / 1024 / 1024
-                    self._log(f"  Size: {size_mb:.1f} MB")
-
-                downloaded = 0
-                last_reported_percent = -1
-                with open(cache_path, 'wb') as f:
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        if self._cancelled:
-                            f.close()
-                            if cache_path.exists():
-                                cache_path.unlink()
-                            return None
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        if total_size > 0:
-                            percent = int((downloaded / total_size) * 100)
-                            # Only report progress when it changes to avoid excessive updates
-                            if percent != last_reported_percent:
-                                logger.debug(f"  Progress: {percent}%")
-                                if tile_progress_callback:
-                                    tile_progress_callback(percent)
-                                last_reported_percent = percent
-
-                size_mb = cache_path.stat().st_size / 1024 / 1024
-                self._log(f"Downloaded: {tile_name} ({size_mb:.1f} MB)")
-                if tile_progress_callback:
-                    tile_progress_callback(100)
-                return cache_path
-
-            except Exception as e:
-                logger.debug(f"  Failed: {e}")
+                waiting = {"sleep": self._wait} if self._wait else {}
+                cd.fetch(self.session, url, str(cache_path),
+                         cancelled=lambda: self._cancelled,
+                         progress=tile_progress_callback, log=self._log,
+                         **waiting)
+            except cd.NotThere:
+                logger.debug(f"  Not found at this URL ({url}), trying next...")
                 continue
+            except cd.Cancelled:
+                return None
+            except cd.NotTheFile as exc:
+                # an error page sent as if it were the tile: not here, then
+                wrong = exc
+                logger.debug(f"  {exc}")
+                continue
+            # any other failure is the network's: the tile is there, and
+            # another year's edition of it is not what was asked for
 
+            size_mb = cache_path.stat().st_size / 1024 / 1024
+            self._log(f"Downloaded: {tile_name} ({size_mb:.1f} MB)")
+            return cache_path
+
+        if wrong is not None:
+            raise cd.DownloadError(f"Tile {tile_name}: {wrong}")
         self._log(f"Tile not found at any URL pattern: {tile_name}")
-        if cache_path.exists():
-            cache_path.unlink()
         return None
 
     def download_tiles_for_bbox(self, bbox: BoundingBox, force: bool = False) -> List[Path]:
-        """Download all tiles needed for a bounding box."""
+        """Download all tiles needed for a bounding box.
+
+        A tile that does not exist is left out - the area reaches beyond
+        what is covered. A tile that exists and could not be fetched raises
+        ``DownloadError``: the elevation model would have a hole where it
+        belongs, and nothing but a line in the log said so.
+        """
         self._cancelled = False
         tile_names = self.tile_calculator.get_required_tiles(bbox)
 
@@ -547,9 +576,9 @@ class DEMProcessor:
         self._log(f"Processing {len(input_files)} tile(s)...")
         self._progress(55)
 
+        src_files = []
         try:
             # Open all files, forcing CRS to EPSG:3035
-            src_files = []
             for f in input_files:
                 src = rasterio.open(f)
                 src_files.append(src)
@@ -571,28 +600,17 @@ class DEMProcessor:
                 )
                 out_meta = src.meta.copy()
             else:
-                mosaic, mosaic_transform = merge(src_files)
-
-                merged_meta = src_files[0].meta.copy()
-                merged_meta.update({
-                    "driver": "GTiff",  # Explicitly set driver
-                    "height": mosaic.shape[1],
-                    "width": mosaic.shape[2],
-                    "transform": mosaic_transform,
-                    "crs": src_crs,  # Force correct CRS
-                })
-
-                temp_merged = output_file.parent / "temp_merged.tif"
-                with rasterio.open(temp_merged, 'w', **merged_meta) as dst:
-                    dst.write(mosaic)
-
-                with rasterio.open(temp_merged) as src:
-                    out_image, out_transform = mask(
-                        src, [mapping(clip_box)], crop=True, all_touched=True
-                    )
-                    out_meta = src.meta.copy()
-
-                temp_merged.unlink()
+                # Only the part of the tiles the flight needs is read. The
+                # tiles used to be merged whole, in memory, and written out
+                # again before clipping: two 1 m tiles of 50 km a side are
+                # some 20 GB each way, for a flight that happens to cross
+                # the line between them.
+                first = src_files[0]
+                bounds = snap_bounds_outward(
+                    (min_x, min_y, max_x, max_y),
+                    (first.transform.c, first.transform.f), first.res)
+                out_image, out_transform = merge(src_files, bounds=bounds)
+                out_meta = first.meta.copy()
 
             # Force correct CRS in output metadata
             out_meta.update({
@@ -607,9 +625,6 @@ class DEMProcessor:
             with rasterio.open(output_file, "w", **out_meta) as dst:
                 dst.write(out_image)
 
-            for src in src_files:
-                src.close()
-
             self._log(f"Clipped to: {output_file} ({out_image.shape[2]}x{out_image.shape[1]})")
             return output_file
 
@@ -618,6 +633,9 @@ class DEMProcessor:
             import traceback
             traceback.print_exc()
             return None
+        finally:
+            for src in src_files:
+                src.close()
 
     def reproject_geotiff(self, input_file: Path, output_file: Path,
                           target_crs: Optional[str] = None) -> Optional[Path]:
@@ -763,8 +781,10 @@ class GLTFMeshGenerator:
                     try:
                         src_epsg = int(source_crs_override.upper().replace("EPSG:", "").strip())
                         self._log(f"Using source CRS override: EPSG:{src_epsg}")
-                    except Exception:  # nosec B110
-                        pass
+                    except Exception:
+                        quiet.problem(
+                            f"The source CRS override {source_crs_override!r} is not an EPSG code and is "
+                            f"ignored")
 
                 # Method 1: Extract EPSG from rasterio CRS without DB lookup
                 # to_epsg() may fail when QGIS's outdated proj.db shadows pyproj's own.
@@ -772,31 +792,31 @@ class GLTFMeshGenerator:
                 if src_epsg is None and src.crs is not None:
                     try:
                         src_epsg = src.crs.to_epsg()
-                    except Exception:  # nosec B110
-                        pass
+                    except Exception:
+                        quiet.detail("The DEM's CRS gave no EPSG code directly; reading it from its description")
                 if src_epsg is None and src.crs is not None:
                     try:
                         import re
                         matches = re.findall(r'ID\["EPSG",(\d+)\]', str(src.crs))
                         if matches:
                             src_epsg = int(matches[-1])
-                    except Exception:  # nosec B110
-                        pass
+                    except Exception:
+                        quiet.detail("No EPSG code could be read from the description of the DEM's CRS")
 
                 # Method 2: Parse EPSG from the CRS string if it is in "EPSG:XXXXX" form
                 # (str(src.crs) can return WKT in newer rasterio - only accept EPSG strings)
                 if src_epsg is None and crs and crs.upper().startswith("EPSG:"):
                     try:
                         src_epsg = int(crs.upper().replace("EPSG:", "").strip())
-                    except Exception:  # nosec B110
-                        pass
+                    except Exception:
+                        quiet.detail(f"The DEM's CRS {crs!r} is not written as an EPSG code")
 
                 # Method 3: Parse EPSG from the caller-provided source_crs parameter
                 if src_epsg is None and source_crs:
                     try:
                         src_epsg = int(source_crs.upper().replace("EPSG:", "").strip())
-                    except Exception:  # nosec B110
-                        pass
+                    except Exception:
+                        quiet.detail(f"The CRS given for the DEM, {source_crs!r}, is not written as an EPSG code")
 
                 # Method 4: Default to UTM 33N if all else fails (common for Austria)
                 if src_epsg is None:
@@ -826,8 +846,10 @@ class GLTFMeshGenerator:
                     _target_epsg_reproject = None
                     try:
                         _target_epsg_reproject = int(source_crs.upper().replace("EPSG:", "").strip())
-                    except Exception:  # nosec B110
-                        pass
+                    except Exception:
+                        quiet.detail(
+                            f"The CRS to reproject the DEM to, {source_crs!r}, is not written as an EPSG "
+                            f"code")
                     if _target_epsg_reproject and _target_epsg_reproject != 4326:
                         try:
                             from rasterio.warp import reproject as _rasterio_reproject
@@ -931,6 +953,8 @@ class GLTFMeshGenerator:
             vertex_map = {}
             vertex_count = 0
 
+            from .core import dem_mesh
+
             for row in rows:
                 for col in cols:
                     if row < height and col < width:
@@ -938,8 +962,11 @@ class GLTFMeshGenerator:
                         if np.isnan(z):
                             continue
 
-                        x = col * pixel_size_x
-                        y = (height - row - 1) * pixel_size_y
+                        # A cell's height is the height at its centre. It
+                        # used to be put at the cell's south-west corner,
+                        # which moved the whole terrain half a cell.
+                        x, y = dem_mesh.cell_position(
+                            row, col, height, pixel_size_x, pixel_size_y)
                         z_local = z - origin_z
 
                         # Z-up coordinate system: x=east, y=north, z=altitude
@@ -1008,7 +1035,9 @@ class GLTFMeshGenerator:
                         "latitude": origin_lat,
                         "longitude": origin_lon,
                         "altitude": origin_z
-                    }
+                    },
+                    # what tells this mesh from one made before
+                    dem_mesh.HEIGHTS_AT: dem_mesh.CELL_CENTRES,
                 }
                 with open(metadata_path, 'w') as f:
                     json.dump(metadata, f, indent=4)
@@ -1248,6 +1277,14 @@ class DEMDownloadWorker(QObject):
             self.finished.emit(True, str(mesh_file))
 
         except Exception as e:
+            from .core.checked_download import DownloadError
+            if isinstance(e, DownloadError):
+                # nothing is built from the tiles that did arrive: the
+                # model would have a hole where the missing one belongs
+                self.log.emit(str(e))
+                self.finished.emit(
+                    False, f"The elevation data could not be downloaded. {e}")
+                return
             import traceback
             error_msg = f"Error during DEM download: {str(e)}"
             logger.error(error_msg)

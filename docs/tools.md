@@ -16,7 +16,7 @@ Documented on their own pages: the [Correction Wizard](correction-wizard.md),
 the [Camera Calibration Wizard](camera-calibration.md), the
 [Flight Strategy Planner](flight-planner.md), the
 [Dependency Manager](installation.md) and
-[custom detectors, trackers and classifiers](custom-implementations.md).
+[custom detectors, trackers, embedding models, classifiers, importers and exporters](custom-implementations.md).
 
 ## 3D Flight Viewer
 
@@ -38,6 +38,8 @@ The 3D Flight Viewer shows the active flight in a separate window: the DEM mesh,
 | **Texture size** | Longest edge of the frame textures |
 | **Hide the undistortion border (mask)** | Use the camera's undistortion mask (`mask_T.png` / `mask_W.png` in the target folder, as the ALFS step does) so the black border of undistorted frames is left out of the draped frames and trail, live ALFS, auto-refine and the reconstruction. **Mask edge erosion** shrinks the mask by a few pixels to drop the dark rim at its edge (starts from the GeoTIFF export's *Edge erosion*). Disabled when the camera has no mask |
 | **Follow camera** | Lock the view to the drone camera of the current frame. Dragging leaves follow mode where the camera was; without it the view can be moved freely while the replay runs |
+| **Show compass** (ticked) | A compass in the top right corner of the 3D view. Its top is the direction the view looks in; the rose turns under it, so the red needle and the **N** are where north is on the screen, and the bearing is written below (`NE 47°`). North is the map's north - the +y of the project's CRS, in which the scene is drawn. Looking straight down, the direction is what is up on the screen. It follows orbiting and *Follow camera* alike, and is in a saved picture of the view (*Save view*) when it is shown. |
+| **Show scale** (ticked) | A scale bar in metres at the bottom of the 3D view, with a round length written over it (`50 m`, `2 km`). The lengths are those of the elevation model, whose coordinates are metres. A view in perspective has no single scale - what is nearer is drawn larger - so the bar holds where the middle of the view meets the terrain. It is drawn anew as the view zooms and moves on to the next round length, follows *Follow camera* too, and is in a saved picture of the view when it is shown. |
 | **Show frustum / route / camera positions** | The current camera's frustum and ground footprint, the route (flown part orange), and markers along it |
 | **Line width / Camera marker size** | Thickness of the route, frustum and track lines, and size of the camera markers (the current camera is drawn larger); scaled for high-DPI screens |
 | **Annotations** | *No annotations*, *Show bounding boxes* or *Show tracks*. Boxes are drawn in 3D on the DEM (each edge projected with the frame's camera, so they sit on the image content): boxes of the current frame solid, boxes seen earlier dashed (**Keep boxes seen earlier**) - an overview of what the flight has seen. In box mode the earlier boxes of every k-th frame are kept; in track mode the last box of every track seen so far, plus each track's history as a line on the ground (optionally the last N frames). **Box line width** sets their thickness |
@@ -75,6 +77,7 @@ A second way, next to the [Correction Wizard](correction-wizard.md), to find the
 A 3D reconstruction of a frame range from the **RGB** frames, with the poses fixed and the DEM as prior:
 
 - **Frames**: the range defaults to the whole flight (**All**); **Here** limits it to ±100 frames around the current one.
+- **Memory**: the keyframes are read when a step needs them, and at most about 1 GB of them is kept at a time - so the range can be the whole flight. (Up to 9.0 every keyframe of the range was read before the reconstruction started and kept until it was done: 11 MB each at the default *Image size* of 1280 px, 14 GB for the 5 km of a survey flight at the default *Keyframe spacing* of 4 m - a range of more than a few hundred keyframes ran out of memory. With fewer keyframes than fit in the gigabyte nothing changes; with more, frames are read again when they are needed again, which costs some time during texturing.)
 - **Sparse points**: SIFT features of neighbouring keyframes, triangulated with the corrected cameras and kept when they reproject within 2 px and lie in the height band above the DEM.
 - **Dense surface** by pairwise stereo: every keyframe is matched against its next two keyframes as a rectified stereo pair in image space (semi-global block matching with a left-right check). Each pair's orientation comes from its own images - or from the refined poses - and its scale from the ground on the DEM; the pairs' depth maps then vote for a height per ground cell (*Heights from / to / step* above the DEM) and the median wins. Cells without a height take the one around them, gaps enclosed by measured cells are closed, and only ground the frames cover is meshed. The DEM is bare earth, so the result is the height of what stands on it - vegetation, buildings.
 - **Texture**: a high-resolution orthophoto of the surface (**Texture pixel size**, default 5 cm, at most 4096 px) from the RGB frames, or from the **thermal** frames linked by capture time (each with its own poses and corrections), draped on the smoother surface - a sharp image on a clean shape. Cells hidden from a camera by the surface are skipped for that camera.
@@ -152,6 +155,8 @@ Instead of manually re-drawing a box on a far-away frame, **Propagate box (geo)*
 
 Several tracks can be propagated in one step: select them in the track list (Ctrl / Shift click, the same selection used for merging and deleting) and the button changes to **Propagate boxes (geo) - _n_ tracks**, projecting each selected track's box on the current frame. Tracks are handled independently - one whose box has no DEM intersection, or that has no box on the current frame at all, is skipped without aborting the others, and a summary afterwards lists per track what was created and what was skipped.
 
+**Merging label tracks.** Select two or more tracks and merge them into one: the lowest track id survives, the key frames are combined, and the last key frame before a gap between the tracks becomes a stop frame (unless you tick *Interpolate across the gaps*). A merged track has **one box per frame** - so where the tracks show a box on the same frames, its key frames are taken from the tracks in turn. That is right for one animal labelled twice and wrong for two animals, whose merged track would jump between them with one animal's box gone on every shared frame. The tool therefore asks first, naming the tracks, the frames they share and how many boxes cannot be kept (up to 9.0 it merged without a word); the same question comes up for merges accepted from the proposals of the ground-distance search.
+
 ### Cross-modality copy
 
 Wildlife is often easier to spot in one modality than the other (e.g. warm animals in thermal, or distinctive shapes in RGB). Once a modality is labelled, **Copy labels from _&lt;other modality&gt;_** (in the *Overlays* section, its caption follows the current modality) brings those tracks over instead of re-labelling from scratch.
@@ -180,21 +185,29 @@ exports.
 
 ### Saving & pipeline export
 
+If the labels **cannot be saved** - the project is in use by a running step, the drive is gone - the tool says why and stays as it is: closing it, loading another folder or switching the camera is held back until they are saved, or until you choose *Discard* yourself. (Before 9.1 the message was followed by the window closing on the unsaved labels.) A failed autosave switches Autosave off, so the next attempt asks.
+
 **Save Labels** (or the **Autosave** checkbox, which saves automatically shortly after every change) writes per modality:
 
 | File                       | Contents                                                                                            |
 |----------------------------|-----------------------------------------------------------------------------------------------------|
 | `bambi_{t,w}/labels.gpkg`  | Key-frame label tracks and their attributes (source of truth since 6.0)                             |
-| `labels_{t,w}/labels.json` | The same tracks in the 5.x format, still written                                                    |
+| `labels_{t,w}/labels.json` | The tool's own copy of the same tracks, and where the custom field definitions are kept             |
 | `labels_{t,w}/labels.csv`  | Per-frame interpolated export: `frame,track_id,x1,y1,x2,y2,species,sex,age,occlusion,keyframe`      |
+
+The tool **opens the labels from the store**, so it shows what the rest of the plugin did to them: a labelled track deleted in the inspector stays deleted, and a species renamed in the Project Schema keeps its labels. `labels.json` is read instead only when it is the newer of the two - a file copied in from another computer, or a save during which the store could not be written - and it is all there is in a folder without a project store. A missing or damaged `labels.json` no longer costs anything: the labels come from the store and the file is written afresh with the next save.
+
+Whenever the file and the store disagree and it is not certain which is right, the side that is not loaded is kept beside `labels.json` and the tool says so: `labels.json.bak` (the file, when the store was loaded), `labels.replaced.json` (the store's labels, when the file was loaded) or `labels.json.unreadable` (a file that could not be read).
 
 **Add detections to project** turns the interpolated label boxes into detections the rest of the pipeline consumes. The detector's output is untouched - each producer owns its own rows - so the two can coexist and either can be re-run without disturbing the other.
 
 Editing a label and exporting again **re-uses the detections it already produced**: a box you did not move keeps its identity, and only boxes that actually moved need geo-referencing again. Without that, one key-frame edit would invalidate the whole flight, which is why 5.x export was an all-or-nothing rewrite.
 
-Label tracks are also written as **real tracks**, so labelled animals reach the survey analytics and the exports without re-running tracking. A track imported with *Import as label track* replaces the pipeline track it came from, so refining a detector track does not count the animal twice.
+How well the pipeline did against your labels - found, missed and wrongly named animals - is what the [accuracy report](pipeline.md#accuracy-against-hand-labels) on the Processing tab shows.
 
-**Replace detections in project** is the destructive variant: after a confirmation dialog the detector's detections are removed and the labels remain. Re-run **Geo-Reference Detections** and **Track Animals** afterwards to rebuild the QGIS layers from the labels.
+Label tracks are also written as **real tracks**, so labelled animals reach the survey analytics and the exports without re-running tracking. A track imported with *Import as label track* replaces the pipeline track it came from, so refining a detector track does not count the animal twice. A labelled animal keeps its track across exports - the same track id, and with it its **Approved** tick and its thermal/RGB pairing.
+
+**Replace detections in project** is the destructive variant: after a confirmation dialog the detector's detections are removed and the labels remain. Re-run **Geo-Reference Detections** and **Track Animals** afterwards to rebuild the QGIS layers from the labels: with nothing but labelled boxes left, tracking has nothing to associate - the labelled tracks are tracks already - and it records that the tracker's earlier tracks are gone.
 
 ### Controls
 
@@ -223,7 +236,7 @@ The Segmentation Tool prompts Meta's **SAM3** (or **SAM 3.1**) on the extracted 
 |---|---|---|---|
 | **Local - transformers** (`facebook/sam3`) | text, points | yes (`Sam3VideoModel` / `Sam3TrackerVideoModel`) | `transformers >= 5.0`, a Hugging Face read token with access to the gated repository (the **HF token** field - one token shared with the Classification tab, entering it in either place fills both); CPU works, a GPU is much faster |
 | **Local - Meta sam3 package** | text, points | yes - **SAM 3.1** with object multiplexing (~7x faster with many objects) | `pip install git+https://github.com/facebookresearch/sam3.git` (Python >= 3.12, PyTorch >= 2.7, CUDA >= 12.6) and the same token; the SAM 3.1 checkpoint exists only as a bare checkpoint on Hugging Face, so this is the only way to run it |
-| **Remote - Roboflow API** | text | no | a Roboflow API key (kept in QSettings, never in the project) |
+| **Remote - Roboflow API** | text | no | a Roboflow API key (kept in QSettings, never in the project, and masked in the log and in error messages) |
 
 **Check access** asks Hugging Face whether the HF token may read the chosen checkpoint before anything is downloaded. Both local backends download their checkpoint (~3.4 GB) automatically on first use into the plugin's shared model cache (`<QGIS profile>/bambi_deps/models/hf_cache`, the same folder as the DINOv3 backbone), so one download serves every project; the Meta backend can also be pointed at a checkpoint file you already have.
 
@@ -326,7 +339,7 @@ One row per task - occlusion, species, sex - in the order they run.
 | Column | What it decides |
 |--------|-----------------|
 | **Input** | Which camera's features the classifier reads: *Thermal*, *RGB*, or *Matched* (both at once). Matched is the default, because it is where the two sensors complement each other most. |
-| **Model** | *Default* (our published model, downloaded on first use), *Custom* (your own file), or *Off*. |
+| **Model** | *Default* (our published model, downloaded on first use - the version this release was tested with, checked by SHA-256; a file on disk that is another version is replaced and kept as `*.previous`), *Custom* (your own file), or *Off*. |
 | **File / repository** | The model file, for a custom choice. |
 | **Labels** | Opens the class mapping, below. |
 | **Species…** | Sex and life stage: which classifier to use per species. |
@@ -359,11 +372,11 @@ Red deer is the only species with a released sex model, so it is the only sex ro
 
 ## Interactive selection tools
 
-Three map-canvas click tools are available from the BAMBI toolbar to inspect layers that have already been loaded into QGIS.
+Three map-canvas click tools - the *inspectors* - are available from the BAMBI toolbar to inspect layers that have already been loaded into QGIS.
 
 ### Detection / track selection
 
-Click the **Select Detection or Track** tool in the toolbar, then click anywhere on the map canvas to highlight the detection or track bounding box nearest to the clicked point.
+Click the **Inspector: Click Detection / Track** tool in the toolbar, then click anywhere on the map canvas to highlight the detection or track bounding box nearest to the clicked point.
 
 - Works on any layer that was added via **→ Add Detections to QGIS** or **→ Add Tracks to QGIS**
 - The clicked feature is selected in the layer and its attributes are shown in the inspector panel
@@ -371,7 +384,7 @@ Click the **Select Detection or Track** tool in the toolbar, then click anywhere
 
 ![Detection Selection Tool](../images/selection_tool_detections.png)
 
-The inspector (the *Feature Viewer* window) is also opened from the track inventory report: a click on a track's start or end frame there shows the animal at that frame.
+The inspector (the *Feature Viewer* window) is also opened from the track inventory report: a click on a track's start or end frame there shows the animal at that frame. The [review queue](pipeline.md#review-queue) uses it the same way: every track it lists as worth a look is shown here while you decide what it is.
 
 **Track details.** Below the image the viewer lists what the project knows about the track being shown - the same facts as its row in the [track inventory](pipeline.md#track-inventory): species, sex and age with their votes and the model that called them, box counts and occlusion, confidences, frames and times, start and end position, movement, the matched track on the other camera and any labelling-tool annotation. A clicked *detection* shows the details of the track it belongs to. The **Approved** checkmark beside the heading is the inventory's own verdict, written to the track; ticking it here or in the report is the same thing, and an open report follows.
 
@@ -384,15 +397,15 @@ Both ask for confirmation and cannot be undone. The map follows: the box leaves 
 
 ### Field-of-view selection
 
-Click the **Select Field of View** tool in the toolbar, then click on the canvas to select the FoV(s) that contain the clicked point.
+Click one of the two field-of-view inspectors in the toolbar, then click on the canvas to select the FoV(s) that contain the clicked point.
 
 - Works on any layer that was added via **→ Add FoV Layers to QGIS** (not the merged FoV!)
 - If no Field of View layers are present, a warning dialog is shown
 
 There are two versions of the FoV tool:
 
-1. A fast version that just opens the related FoVs
-2. A **geo-referenced** version that also geo-references your click and shows it as a yellow cross. This requires loading the digital elevation model, which takes some time, and the result depends heavily on your calibration parameters and correction factors.
+1. **Inspector: Click FoV** - a fast version that just opens the related FoVs
+2. **Inspector: Click FoV (Geo-Referenced)** - a version that also geo-references your click and shows it as a yellow cross. This requires loading the digital elevation model, which takes some time, and the result depends heavily on your calibration parameters and correction factors.
 
 ![Field-of-View Selection Tool](../images/selection_tool_fov.png)
 

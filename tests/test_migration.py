@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Golden-file tests for the 5.x → 6.0 migration (EXCHANGE_FORMAT_PLAN.md §9).
+"""Golden-file tests for the 5.x → 6.0 migration.
 
 The fixtures below are written in the exact byte layout the 5.x pipeline
 produced, so they pin the parsers as much as the mapping. The migration has no
@@ -127,7 +127,7 @@ def test_is_migrated_reflects_the_project_store(legacy):
 
 
 # ---------------------------------------------------------------------------
-# The frozen species mapping (§1.3)
+# The frozen species mapping
 # ---------------------------------------------------------------------------
 
 def test_legacy_species_class_ids_reproduces_the_5x_rule():
@@ -159,7 +159,7 @@ def test_base_classes_survive_migration(legacy):
 
 
 # ---------------------------------------------------------------------------
-# detections.txt, and the class_id-0 disambiguation (§9)
+# detections.txt, and the class_id-0 disambiguation
 # ---------------------------------------------------------------------------
 
 def test_detections_split_by_the_marker(legacy):
@@ -197,7 +197,7 @@ def test_detection_ids_follow_file_order(legacy):
 
 
 def test_class_zero_above_the_marker_is_animal(legacy):
-    """The detector's 0 means 'an animal' (§1.3)."""
+    """The detector's 0 means 'an animal'."""
     migration.migrate_project(legacy)
     conn = store.open_store(
         store.stage_path(legacy, store.DETECTIONS, "t"), store.DETECTIONS, "t")
@@ -258,7 +258,7 @@ def test_valid_geo_rows_are_linked_to_their_detections(legacy):
 
 
 def test_invalid_geo_rows_become_failures_instead_of_vanishing(legacy):
-    """5.x dropped these silently; they are now accounted for (§3.2)."""
+    """5.x dropped these silently; they are now accounted for."""
     migration.migrate_project(legacy)
     conn = store.open_store(
         store.stage_path(legacy, store.GEOREFERENCED, "t"),
@@ -270,7 +270,7 @@ def test_invalid_geo_rows_become_failures_instead_of_vanishing(legacy):
 
 
 def test_every_detection_is_accounted_for(legacy):
-    """The assertion the old format could not express (§12.2)."""
+    """The assertion the old format could not express."""
     migration.migrate_project(legacy)
     det = store.open_store(
         store.stage_path(legacy, store.DETECTIONS, "t"), store.DETECTIONS, "t")
@@ -337,7 +337,7 @@ def test_track_run_records_where_the_linkage_came_from(legacy):
 
 
 def test_unmatched_track_point_does_not_cost_the_frame(tmp_path):
-    """The core/track_export.py regression, in migration form (§9).
+    """The core/track_export.py regression, in migration form.
 
     5.x discarded every detection in a frame whose counts disagreed. Here the
     one unmatchable point is dropped and the rest of the frame survives.
@@ -410,7 +410,7 @@ def test_label_tracks_and_keyframes(legacy):
 
 
 def test_sex_and_age_become_enum_value_ids(legacy):
-    """Stored by id, so a later rename cannot orphan them (§5.1)."""
+    """Stored by id, so a later rename cannot orphan them."""
     migration.migrate_project(legacy)
     conn = store.open_store(
         store.stage_path(legacy, store.LABELS, "t"), store.LABELS, "t")
@@ -551,7 +551,7 @@ def test_both_modalities_are_migrated(tmp_path):
 
 
 def test_trex_folder_is_flagged_as_indistinguishable(tmp_path):
-    """5.x wrote TRex detections in the detector's own format (§9)."""
+    """5.x wrote TRex detections in the detector's own format."""
     root = str(tmp_path / "flight")
     _write(os.path.join(root, "detections_t", "detections.txt"),
            "1 10.0 20.0 30.0 40.0 0.9 0\n")
@@ -597,6 +597,98 @@ def test_migration_refuses_a_folder_the_pipeline_already_wrote(tmp_path):
         store.stage_path(root, store.DETECTIONS, "t"), store.DETECTIONS, "t")
     assert len(_rows(conn, "SELECT * FROM detections")) == 1
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# A folder that only has its settings stored is not a migrated folder
+# ---------------------------------------------------------------------------
+
+def _settings_only(folder):
+    """What saving the QGIS project does to a flight's folder."""
+    from bambi_wildlife_detection.core import flights
+    flights.save_config(folder, {"Input/TargetFolder": folder,
+                                 "Detection/Confidence": "0.42"})
+
+
+def test_stored_settings_do_not_make_a_folder_migrated(legacy):
+    """``project.gpkg`` appears as soon as the folder is a flight's, long
+    before anything is imported - and used to end the migration there."""
+    _settings_only(legacy)
+
+    assert os.path.isfile(store.project_path(legacy))
+    assert migration.holds_only_settings(legacy)
+    assert migration.existing_stores(legacy) == []
+    assert not migration.is_migrated(legacy)
+
+
+def test_a_folder_with_only_its_settings_is_migrated_in_full(legacy):
+    from bambi_wildlife_detection.core import flights
+
+    _settings_only(legacy)
+    report = migration.migrate_project(legacy)
+
+    assert report.counts["detections_detector"] == 3
+    assert not any("already has a 6.0 store" in w for w in report.warnings)
+    assert migration.is_migrated(legacy)
+    # ... and the settings are still there
+    assert flights.load_config(legacy)["Detection/Confidence"] == "0.42"
+
+
+def test_the_result_is_the_same_as_without_stored_settings(legacy, tmp_path):
+    import shutil
+
+    twin = str(tmp_path / "twin")
+    shutil.copytree(legacy, twin)
+    _settings_only(twin)
+
+    plain = migration.migrate_project(legacy)
+    over_settings = migration.migrate_project(twin)
+
+    assert over_settings.counts == plain.counts
+    for root in (legacy, twin):
+        conn = store.open_store(store.project_path(root), store.PROJECT)
+        assert [r["name"] for r in conn.execute(
+            "SELECT name FROM species WHERE name = 'wolf'")] == ["wolf"]
+        conn.close()
+
+
+def test_a_species_added_before_migrating_still_blocks(legacy):
+    """Legacy species keep the ids 5.x gave them; one the user added in the
+    meantime may sit on such an id, and labels would change species."""
+    _settings_only(legacy)
+    conn = store.open_store(store.project_path(legacy), store.PROJECT)
+    conn.execute("INSERT INTO species (species_id, name) VALUES (10, 'lynx')")
+    conn.commit()
+    conn.close()
+
+    assert not migration.holds_only_settings(legacy)
+    assert migration.existing_stores(legacy) == ["project.gpkg"]
+    report = migration.migrate_project(legacy)
+    assert report.counts == {}
+    assert any("already has a 6.0 store" in w for w in report.warnings)
+
+
+def test_a_detection_source_still_blocks(legacy):
+    _settings_only(legacy)
+    conn = store.open_store(store.project_path(legacy), store.PROJECT)
+    conn.execute("INSERT INTO detection_sources (kind, model, created_at) "
+                 "VALUES ('detector', 'model.pt', '')")
+    conn.commit()
+    conn.close()
+
+    assert migration.existing_stores(legacy) == ["project.gpkg"]
+
+
+def test_an_unreadable_project_store_is_not_only_settings(legacy):
+    with open(store.project_path(legacy), "w") as handle:
+        handle.write("not a GeoPackage")
+
+    assert not migration.holds_only_settings(legacy)
+    assert migration.existing_stores(legacy) == ["project.gpkg"]
+
+
+def test_no_project_store_is_not_only_settings(legacy):
+    assert not migration.holds_only_settings(legacy)
 
 
 def test_existing_stores_lists_what_is_there(legacy):

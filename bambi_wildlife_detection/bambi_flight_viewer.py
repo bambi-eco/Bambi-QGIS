@@ -35,6 +35,7 @@ except ImportError:  # Qt6
 
 from .core import flight_viewer as fv
 from .core import flight_viewer_geometry as geo
+from .gui_utils import ClosesOnce, let_thread_finish
 
 SETTINGS_GROUP = "bambi/flight_viewer"
 
@@ -244,7 +245,7 @@ class _FallbackView(QLabel):
             Qt.TransformationMode.SmoothTransformation))
 
 
-class FlightViewerDialog(QDialog):
+class FlightViewerDialog(ClosesOnce, QDialog):
     """The 3D Flight Viewer window."""
 
     def __init__(self, iface, dock_widget=None, parent=None):
@@ -615,6 +616,22 @@ class FlightViewerDialog(QDialog):
         self.wire_check = QCheckBox("Wireframe")
         self.wire_check.toggled.connect(self._on_base_changed)
         f.addRow(self.wire_check)
+        self.compass_check = QCheckBox("Show compass")
+        self.compass_check.setChecked(True)
+        self.compass_check.setToolTip(
+            "A compass in the corner of the 3D view: its top is the "
+            "direction the view looks in, the red needle points to the "
+            "map's north, and the bearing is written below it.")
+        self.compass_check.toggled.connect(self._on_compass_toggled)
+        f.addRow(self.compass_check)
+        self.scale_check = QCheckBox("Show scale")
+        self.scale_check.setChecked(True)
+        self.scale_check.setToolTip(
+            "A scale bar in metres at the bottom of the 3D view. It holds "
+            "where the middle of the view meets the terrain - what is "
+            "nearer is drawn larger - and changes as the view zooms.")
+        self.scale_check.toggled.connect(self._on_scale_toggled)
+        f.addRow(self.scale_check)
         lay.addWidget(base)
 
         row = QHBoxLayout()
@@ -699,7 +716,7 @@ class FlightViewerDialog(QDialog):
               "route_check", "poses_check", "history_spin", "step_spin",
               "loop_check", "dem_opacity_slider", "mask_check", "line_spin",
               "marker_spin", "seen_check", "seen_step_spin", "ann_width_spin",
-              "erosion_spin")
+              "erosion_spin", "compass_check", "scale_check")
     _SAVED_COMBOS = ("drape_combo", "annotation_combo", "speed_combo",
                      "texture_combo", "base_combo", "detail_combo", "trail_res_combo")
 
@@ -935,6 +952,14 @@ class FlightViewerDialog(QDialog):
         if self.follow_check.isChecked():
             self.follow_check.setChecked(False)
 
+    def _on_compass_toggled(self, on):
+        if self.viewport is not None:
+            self.viewport.set_compass_visible(on)
+
+    def _on_scale_toggled(self, on):
+        if self.viewport is not None:
+            self.viewport.set_scale_visible(on)
+
     def _on_camera_changed(self):
         new = self.camera_combo.currentData()
         if not new or new == self.modality or self.scene is None:
@@ -1011,8 +1036,7 @@ class FlightViewerDialog(QDialog):
         self._detail_worker.start()
 
     def _finish_detail_worker(self):
-        if self._detail_worker is not None:
-            self._detail_worker.wait(2000)
+        let_thread_finish(self._detail_worker, wait_ms=2000)
         self._detail_worker = None
 
     def _on_detail_ready(self, fraction, result):
@@ -1441,8 +1465,7 @@ class FlightViewerDialog(QDialog):
         self._ortho_worker.start()
 
     def _finish_ortho_worker(self):
-        if self._ortho_worker is not None:
-            self._ortho_worker.wait(2000)
+        let_thread_finish(self._ortho_worker, wait_ms=2000)
         self._ortho_worker = None
 
     def _on_ortho_loaded(self, modality, data):
@@ -1500,7 +1523,7 @@ class FlightViewerDialog(QDialog):
         self._outlines = {}
         if self._outline_worker is not None:
             self._outline_worker.stop()
-            self._outline_worker.wait(2000)
+            let_thread_finish(self._outline_worker, wait_ms=2000)
             self._outline_worker = None
         if self.scene is None or self.scene.image_size is None \
                 or self.annotation_combo.currentData() == ANNOTATION_NONE \
@@ -1724,19 +1747,20 @@ class FlightViewerDialog(QDialog):
                                             f"view_{self.index:05d}.png"),
             "PNG image (*.png)")
         if path:
-            self.viewport.grabFramebuffer().save(path)
+            self.viewport.grab_view().save(path)
             self.status(f"Saved {path}")
 
-    def closeEvent(self, event):
+    def _when_closed(self):
         self.stop()
         self._save_settings()
-        if self._detail_worker is not None:
-            self._detail_worker.wait(10000)
+        # Workers that are still busy after the wait end by themselves; a
+        # thread destroyed with the window while it runs takes QGIS down.
+        let_thread_finish(self._detail_worker, wait_ms=10000)
         if self._outline_worker is not None:
             self._outline_worker.stop()
-            self._outline_worker.wait(5000)
-        if self._ortho_worker is not None:
-            self._ortho_worker.wait(10000)
+            let_thread_finish(self._outline_worker, wait_ms=5000)
+        let_thread_finish(self._ortho_worker, wait_ms=10000)
+        let_thread_finish(getattr(self, "_worker", None), wait_ms=2000)
         for panel in ("alfs_panel", "corrections_panel", "recon_panel"):
             p = getattr(self, panel, None)
             if p is not None and hasattr(p, "shutdown"):
@@ -1745,4 +1769,3 @@ class FlightViewerDialog(QDialog):
             self.cache.shutdown()
         if self.viewport is not None:
             self.viewport.dispose()
-        super().closeEvent(event)

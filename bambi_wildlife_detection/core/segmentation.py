@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import hf_access, sam3_local
+from . import quiet
 
 # ---------------------------------------------------------------------------
 # Vocabulary
@@ -152,8 +153,10 @@ class SegmentationRequest:
     confidence: float = 0.5
     model: str = ""                     # HF repo (transformers) / version (meta)
     checkpoint_path: str = ""           # meta backend: local .pt, optional
-    api_key: str = ""                   # roboflow
-    hf_token: str = ""                  # gated downloads
+    # Credentials: kept out of the object's repr, so that an error message
+    # or a log line that quotes the request cannot quote them.
+    api_key: str = field(default="", repr=False)    # roboflow
+    hf_token: str = field(default="", repr=False)   # gated downloads
     device: str = "auto"
     models_dir: str = ""
     source: str = SOURCE_FRAMES         # frames | orthomosaic
@@ -474,8 +477,8 @@ class RoboflowBackend(SegmentationBackend):
         if self._session is not None:
             try:
                 self._session.close()
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.detail("The connection to the segmentation service could not be closed")
             self._session = None
 
     def segment_image(self, image_path, texts, points, names, confidence):
@@ -493,12 +496,49 @@ class RoboflowBackend(SegmentationBackend):
             "image": {"type": "base64", "value": image_b64},
             "prompts": [{"type": "text", "text": p} for p in texts],
         }
-        response = self._session.post(
-            self.endpoint, params={"api_key": self.api_key},
-            headers={"Content-Type": "application/json"}, json=payload,
-            timeout=(10, 120))
-        response.raise_for_status()
-        return self.normalise(response.json(), self.output_format)
+        return self.normalise(self._post(payload), self.output_format)
+
+    def _post(self, payload: dict) -> dict:
+        """The service's answer to *payload*.
+
+        The key travels as a query parameter - that is Roboflow's interface -
+        so the URL of the request holds it, and the HTTP library quotes that
+        URL in every error it raises ("401 ... for url: ...?api_key=..."),
+        which went into the log as it was. A failure is therefore reported
+        in our own words, with the key taken out of whatever is quoted, and
+        without the original exception chained on.
+        """
+        import requests
+
+        from .redaction import redact
+
+        try:
+            response = self._session.post(
+                self.endpoint, params={"api_key": self.api_key},
+                headers={"Content-Type": "application/json"}, json=payload,
+                timeout=(10, 120))
+        except requests.RequestException as exc:
+            message = redact(exc, [self.api_key])
+            raise SegmentationError(
+                f"The Roboflow service could not be reached: {message}"
+            ) from None
+
+        status = response.status_code
+        if status in (401, 403):
+            raise SegmentationError(
+                f"Roboflow did not accept the API key (HTTP {status}). "
+                "Check the key in the Segmentation Tool.")
+        if status >= 400:
+            detail = redact((response.text or "")[:300], [self.api_key])
+            raise SegmentationError(
+                f"The Roboflow service answered with an error (HTTP "
+                f"{status}){': ' + detail if detail.strip() else ''}")
+        try:
+            return response.json()
+        except ValueError:
+            raise SegmentationError(
+                "The Roboflow service sent an answer that is not JSON."
+            ) from None
 
     @staticmethod
     def normalise(response: dict, output_format: str = "polygon") -> List[dict]:
@@ -568,9 +608,9 @@ class TransformersBackend(SegmentationBackend):
                  token: str = "",  # nosec B107
                  device: str = "auto", log_fn=None):
         super().__init__(log_fn)
-        from .classification import split_revision
+        from .classification import resolve_revision
 
-        self.model_id, self.revision = split_revision(
+        self.model_id, self.revision = resolve_revision(
             model_id or sam3_local.DEFAULT_SAM3_REPO)
         self.models_dir = models_dir
         self.token = token
@@ -604,8 +644,8 @@ class TransformersBackend(SegmentationBackend):
             import torch
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        except Exception:  # nosec B110
-            pass
+        except Exception:
+            quiet.detail("The graphics card's cache could not be emptied")
 
     def _text_image_model(self):
         if self._text_image is None:
@@ -1014,8 +1054,8 @@ class MetaSam3Backend(SegmentationBackend):
             if shutdown is not None:
                 try:
                     shutdown()
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.detail("The segmentation model could not be shut down")
 
     # -- both calls are one clip ------------------------------------------
 
@@ -1085,8 +1125,8 @@ class MetaSam3Backend(SegmentationBackend):
             try:
                 self._predictor.handle_request(request={
                     "type": "close_session", "session_id": session_id})
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.detail("The segmentation session could not be closed")
         return results
 
     def _propagate(self, session_id, total, confidence, pace: SequencePace,

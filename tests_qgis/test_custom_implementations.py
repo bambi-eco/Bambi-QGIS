@@ -38,10 +38,35 @@ def no_trust(monkeypatch):
 
 
 def test_the_boxes_exist_and_start_off(dock):
-    assert set(dock._custom_boxes) == {"detector_t", "detector_w", "tracker"}
+    assert set(dock._custom_boxes) == {"detector_t", "detector_w", "tracker",
+                                       "embedder", "importer", "exporter"}
     config = dock.get_config()["custom_implementations"]
-    assert not any(custom_models.is_custom(spec) for spec in config.values())
+    # the importer replaces nothing: it runs when its own button is pressed
+    assert not any(custom_models.is_custom(spec)
+                   for key, spec in config.items()
+                   if key not in ("importer", "exporter"))
     assert dock.custom_samples_btn is not None
+
+
+def test_the_samples_are_handed_out_on_the_project_tab(dock, tmp_path,
+                                                       monkeypatch):
+    """They cover every kind of custom code, not detection alone."""
+    from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
+
+    tabs = dock.config_sub_tabs
+    pages = [tabs.tabText(index) for index in range(tabs.count())
+             if tabs.widget(index).isAncestorOf(dock.custom_samples_btn)]
+    assert pages == ["Project"]
+
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: str(tmp_path))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    dock.custom_samples_btn.click()
+
+    kinds = {name.split("_")[0] for name in os.listdir(tmp_path)
+             if name.endswith(".py")}
+    assert kinds == {"detector", "tracker", "classifier", "embedder",
+                     "importer", "exporter"}
 
 
 def test_a_box_is_mirrored_into_the_configuration(dock, impl):

@@ -22,6 +22,7 @@ from qgis.core import (
     QgsProject, QgsVectorLayer,
 )
 from qgis.PyQt import sip
+from .core import quiet
 
 TRACK_TYPES = ("track_final", "track_path")
 DETECTION_TYPE = "detection"
@@ -111,8 +112,8 @@ def _refresh_canvas() -> None:
         from qgis.utils import iface
         if iface is not None:
             iface.mapCanvas().refresh()
-    except Exception:  # nosec B110 - no canvas outside QGIS
-        pass
+    except Exception:  # no canvas outside QGIS
+        quiet.detail("The map canvas could not be refreshed")
 
 
 def _track_layers(target_folder: str, modality: str,
@@ -163,16 +164,16 @@ def remove_detection(target_folder: str, modality: str, detection_id: int,
                      frame: int, confidence: float, class_id: int) -> int:
     """Take a deleted detection's polygon out of the detection layers.
 
-    Layers written before this release carry a running index in ``det_id``
-    rather than the store id, so the box is identified the way the
-    inspector identifies a clicked one: by frame, confidence and class.
-    When that still leaves several candidates (two boxes of one class with
-    the same rounded confidence on one frame), ``det_id`` decides.
+    The polygon is the one built from that detection: its ``det_id`` is the
+    store's id. Only a layer written before the ids carries a running index
+    there instead - then the id names no polygon of the frame, or one with
+    another confidence - and the box is found by frame, confidence and
+    class, as it used to be for every layer. (That left the polygon of a
+    box in place whose species had been classified since the layer was
+    added: its class no longer matched.)
     Returns the number of polygons removed.
     """
-    def _same_box(feature) -> bool:
-        if _attr(feature, "frame") != frame or _attr(feature, "class_id") != class_id:
-            return False
+    def _same_confidence(feature) -> bool:
         found = _attr(feature, "confidence")
         if found is None:
             return False
@@ -180,11 +181,12 @@ def remove_detection(target_folder: str, modality: str, detection_id: int,
 
     removed = 0
     for layer in _layers(target_folder, [DETECTION_TYPE], modality):
-        candidates = [f for f in layer.getFeatures() if _same_box(f)]
-        if len(candidates) > 1:
-            by_id = [f for f in candidates if _attr(f, "det_id") == detection_id]
-            if by_id:
-                candidates = by_id
+        on_frame = [f for f in layer.getFeatures()
+                    if _attr(f, "frame") == frame]
+        same = [f for f in on_frame if _same_confidence(f)]
+        candidates = [f for f in same if _attr(f, "det_id") == detection_id]
+        if not candidates:
+            candidates = [f for f in same if _attr(f, "class_id") == class_id]
         fids = [f.id() for f in candidates]
         if fids:
             layer.dataProvider().deleteFeatures(fids)
@@ -245,11 +247,18 @@ def redraw_track(target_folder: str, modality: str, track_id: int) -> dict:
         return {"removed": len(layers["track_final"] + layers["track_path"]),
                 "points": 0}
 
+    # What the animal is travels with the redrawn feature, so its colour
+    # and its sex / age indicator stay true (core.map_symbols).
+    from .core import map_symbols
+    animal = map_symbols.track_attributes(
+        target_folder, modality, [track_id]).get(int(track_id), {})
+
     last = points[-1]
     for layer in layers["track_final"]:
         _set_feature(layer, _polygon(last), {
             "track_id": track_id, "frame": last["frame"],
-            "confidence": last["confidence"], "class_id": last["class_id"]})
+            "confidence": last["confidence"], "class_id": last["class_id"],
+            **animal})
 
     if len(points) < 2:
         _remove_layers(layers["track_path"])
@@ -263,7 +272,7 @@ def redraw_track(target_folder: str, modality: str, track_id: int) -> dict:
                 "start_frame": points[0]["frame"],
                 "end_frame": points[-1]["frame"],
                 "num_detections": len(points),
-                "avg_confidence": round(avg_conf, 4)})
+                "avg_confidence": round(avg_conf, 4), **animal})
 
     _refresh_canvas()
     return {"removed": 0 if len(points) >= 2 else len(layers["track_path"]),

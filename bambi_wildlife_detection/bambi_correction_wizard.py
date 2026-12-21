@@ -2,7 +2,15 @@
 """
 BAMBI Correction Wizard
 =======================
-Three-step dialog for computing and storing camera correction factors.
+Dialog for computing and storing camera correction factors. Its first view
+asks how the correction is to be found:
+
+* **Corresponding point** - the steps below: the user clicks the same
+  ground point on two frames.
+* **Corresponding track positions** - from animals that stood still: the
+  boxes of each such animal should land on one point of the ground
+  (``bambi_track_correction_wizard.TrackCorrectionPage``,
+  ``core.track_correction``).
 
 Step 1 - Point Selection
     Side-by-side frame views; the user places one corresponding ground point
@@ -55,13 +63,20 @@ from qgis.PyQt.QtGui import (
     QPen, QPixmap,
 )
 
+#: The pages of the wizard's stack. The two steps of "Corresponding point"
+#: keep the indices they always had.
+PAGE_POINTS, PAGE_CALIBRATE, PAGE_MODE, PAGE_TRACKS = range(4)
+MODE_POINT, MODE_TRACKS = "point", "tracks"
+
 # Angle wrapping and circle-intersection helpers moved to
 # core.correction_solver; re-exported under their old names.
+from .gui_utils import ClosesOnce, mouse_xy
 from .core.correction_solver import (  # noqa: F401 - re-exported API
     circles_intersect as _circles_intersect,
     wrap_deg as _wrap_deg,
     wrap_rad as _wrap_rad,
 )
+from .core import quiet
 
 
 # ---------------------------------------------------------------------------
@@ -191,8 +206,9 @@ class ClickableImageLabel(QLabel):
             return
         if self._img_rect is None or self._src_pixmap is None:
             return
-        ix = event.x() - self._img_rect.left()
-        iy = event.y() - self._img_rect.top()
+        x, y = mouse_xy(event)
+        ix = x - self._img_rect.left()
+        iy = y - self._img_rect.top()
         if not (0 <= ix < self._img_rect.width() and 0 <= iy < self._img_rect.height()):
             return
         norm_x = ix / self._img_rect.width()
@@ -637,7 +653,7 @@ class CirclePlotWidget(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        side = self._near_point(event.x(), event.y())
+        side = self._near_point(*mouse_xy(event))
         if side is None:
             super().mousePressEvent(event)
             return
@@ -657,13 +673,13 @@ class CirclePlotWidget(QWidget):
     def mouseMoveEvent(self, event):
         if self._drag_side is not None:
             if self._tf is not None:
-                self._drag_cur_world = self._screen_to_world(event.x(), event.y())
+                self._drag_cur_world = self._screen_to_world(*mouse_xy(event))
                 self._update_drag_preview()
                 self.update()
             event.accept()
             return
         # Hover cursor feedback
-        side = self._near_point(event.x(), event.y())
+        side = self._near_point(*mouse_xy(event))
         self.setCursor(Qt.CursorShape.OpenHandCursor if side is not None else Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event):
@@ -975,9 +991,12 @@ class _ProbeWorker(QThread):
         # Single source: core.camera_pose (1× rotation correction rule)
         try:
             from .core.camera_pose import build_camera
+            # The frame's own shape: with "Preserve original aspect ratio"
+            # the frames are not square, and a square camera casts the ray
+            # of a point off the image centre in the wrong direction.
             camera = build_camera(
                 pose, correction['translation'], correction['rotation'],
-                aspect_ratio=1.0)
+                aspect_ratio=(img_w / img_h) if img_h else 1.0)
         except RuntimeError:
             return None
 
@@ -1053,17 +1072,9 @@ class _LightFieldRenderWorker(QThread):
             self.error.emit(f"{exc}\n\n{traceback.format_exc()}")
 
     def _render(self):
-        from pyrr import Quaternion
-        from alfspy.render.render import (
-            read_gltf, process_render_data,
-            make_camera, make_shot_loader, release_all,
-        )
+        from alfspy.render.render import read_gltf, process_render_data
         from .core.render_context import make_render_context
-        from alfspy.render.data import BaseSettings, CameraPositioningMode
-        from alfspy.core.rendering.renderer import Renderer
-        from alfspy.core.rendering import CtxShot, Resolution, TextureData
         from alfspy.core.util.geo import get_aabb
-        from .core.camera_pose import shot_pose
 
         p = self._p
         corr = p['correction']
@@ -1090,7 +1101,35 @@ class _LightFieldRenderWorker(QThread):
 
         self.progress.emit(25)
 
+        # The context of this one preview, and what is made on it, is given
+        # back however the render ends. A render that failed - no frame
+        # found, a driver error - used to leave all of it behind, once per
+        # try, for as long as QGIS ran.
+        from .core.render_resources import (
+            release_context, release_renderer, release_shot)
+
         ctx = make_render_context()
+        shots = []
+        made = {}
+        try:
+            return self._render_on(ctx, shots, made, mesh_data, texture_data,
+                                   mesh_aabb, cor_t, cor_r)
+        finally:
+            release_renderer(made.get("renderer"))
+            for shot in shots:
+                release_shot(shot)
+            release_context(ctx)
+
+    def _render_on(self, ctx, shots, made, mesh_data, texture_data,
+                   mesh_aabb, cor_t, cor_r):
+        from pyrr import Quaternion
+        from alfspy.render.render import make_camera, make_shot_loader
+        from alfspy.render.data import BaseSettings, CameraPositioningMode
+        from alfspy.core.rendering.renderer import Renderer
+        from alfspy.core.rendering import CtxShot, Resolution, TextureData
+        from .core.camera_pose import shot_pose
+
+        p = self._p
 
         # Load undistortion mask if available
         mask = None
@@ -1100,7 +1139,6 @@ class _LightFieldRenderWorker(QThread):
             if mask_img is not None:
                 mask = TextureData(CtxShot._cvt_img(mask_img))
 
-        shots = []
         default_fov = 50.0
 
         for fi in p['frames']:
@@ -1117,16 +1155,23 @@ class _LightFieldRenderWorker(QThread):
             # the geo-referencing uses - so the preview shows what the
             # correction does to the results.
             cam_pos, cam_rot = shot_pose(
-                {'location': loc, 'rotation': rot}, cor_t, cor_r)
+                {'location': loc, 'rotation': rot,
+                 'grid_convergence': fi.get('grid_convergence', 0.0)},
+                cor_t, cor_r)
+
+            # The shot has the shape of its image (see above).
+            from .core import poses as poses_core
+            shot_aspect = poses_core.aspect_ratio(
+                poses_core.image_size(img_path))
 
             try:
                 shot = CtxShot(
                     ctx, img_path, cam_pos, cam_rot,
-                    fovy, 1, None, lazy=False,
+                    fovy, shot_aspect, None, lazy=False,
                 )
                 shots.append(shot)
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem(f"The frame {img_path} could not be loaded for the preview and is left out")
 
         if not shots:
             raise RuntimeError(
@@ -1159,6 +1204,7 @@ class _LightFieldRenderWorker(QThread):
         cam_cy = float(camera.transform.position.y)
 
         renderer = Renderer(settings.resolution, ctx, camera, mesh_data, texture_data)
+        made["renderer"] = renderer
         shot_loader = make_shot_loader(shots)
         result = renderer.render_integral(
             shot_loader,
@@ -1169,9 +1215,6 @@ class _LightFieldRenderWorker(QThread):
             alpha_threshold=0.5,
         )
 
-        self.progress.emit(95)
-        renderer.release()
-        release_all(ctx, shots)
         self.progress.emit(100)
         return {
             'image': result,
@@ -1186,7 +1229,7 @@ class _LightFieldRenderWorker(QThread):
 # Main wizard dialog
 # ---------------------------------------------------------------------------
 
-class BambiCorrectionWizard(QDialog):
+class BambiCorrectionWizard(ClosesOnce, QDialog):
     """Three-step wizard for calibrating camera correction factors.
 
     Parameters
@@ -1255,32 +1298,24 @@ class BambiCorrectionWizard(QDialog):
         self.setMinimumSize(920, 660)
         self.resize(1120, 760)
 
+        # Why the wizard cannot open, said once it is on screen. The timer
+        # calls a method of this dialog, so it is dropped with the dialog:
+        # a lambda fired all the same, into a dialog that was gone.
+        self._refusal = None
         err = self._validate_config()
         if err:
-            QTimer.singleShot(
-                0,
-                lambda: (
-                    QMessageBox.critical(self, "Cannot open wizard", err),
-                    self.reject(),
-                ),
-            )
+            self._refusal = (QMessageBox.critical, "Cannot open wizard", err)
+            QTimer.singleShot(0, self._refuse)
             return
 
         self._load_poses()
 
         if not any(self._poses.values()):
-            QTimer.singleShot(
-                0,
-                lambda: (
-                    QMessageBox.warning(
-                        self,
-                        "No Poses Found",
-                        "No poses file was found in the target folder.\n\n"
-                        "Please extract thermal or RGB frames first.",
-                    ),
-                    self.reject(),
-                ),
-            )
+            self._refusal = (
+                QMessageBox.warning, "No Poses Found",
+                "No poses file was found in the target folder.\n\n"
+                "Please extract thermal or RGB frames first.")
+            QTimer.singleShot(0, self._refuse)
             return
 
         self._setup_ui()
@@ -1313,8 +1348,8 @@ class BambiCorrectionWizard(QDialog):
                 try:
                     with open(path, 'r', encoding='utf-8') as fh:
                         self._poses[suffix] = json.load(fh)
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.problem(f"The poses file {path} could not be read")
 
     # ------------------------------------------------------------------
     # UI construction
@@ -1376,6 +1411,19 @@ class BambiCorrectionWizard(QDialog):
         self._page2 = self._build_page2()
         self._stack.addWidget(self._page1)
         self._stack.addWidget(self._page2)
+        # After the two steps of "Corresponding point", whose indices the
+        # rest of the wizard goes by: the view that is shown first, and
+        # the other mode.
+        self._mode_page = self._build_mode_page()
+        self._stack.addWidget(self._mode_page)
+        from .bambi_track_correction_wizard import TrackCorrectionPage
+        self._track_page = TrackCorrectionPage(self._config, self)
+        self._track_page.correctionFileSaved.connect(
+            self.correctionFileSaved.emit)
+        self._track_page.backRequested.connect(
+            lambda: self._goto(PAGE_MODE))
+        self._track_page.closeRequested.connect(self.reject)
+        self._stack.addWidget(self._track_page)
 
         # Dialog-level shortcuts - active whenever the dialog has focus,
         # regardless of which child widget was last clicked.
@@ -1389,20 +1437,80 @@ class BambiCorrectionWizard(QDialog):
         sc_l = QShortcut(QKeySequence("L"), self)
         sc_l.activated.connect(self._on_shortcut_l)
 
-        self._goto(0)
+        self._goto(PAGE_MODE)
+
+    # ---- Mode -------------------------------------------------------------
+
+    def _build_mode_page(self) -> QWidget:
+        """The first view: how is the correction to be found?"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addStretch(1)
+        question = QLabel("How do you want to find the correction?")
+        question.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(question)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self._mode_buttons = {}
+        for mode, title, text, slot in (
+                (MODE_POINT, "Corresponding point",
+                 "Click the same ground point - a road corner, the edge "
+                 "of a roof - on two frames. The correction is the one "
+                 "that puts both clicks on the same spot. Works on any "
+                 "flight with a feature that can be found twice.",
+                 self.choose_point_mode),
+                (MODE_TRACKS, "Corresponding track positions",
+                 "No clicking: animals that stood still. The boxes of "
+                 "each such animal should land on one point of the "
+                 "ground; the correction is the one that brings them "
+                 "together, optionally refined by the sharpness of ALFS "
+                 "integrals. Needs imported or hand-labelled tracks, and "
+                 "animals that moved have to be unticked.",
+                 self.choose_track_mode)):
+            box = QGroupBox(title)
+            box.setFixedWidth(360)
+            box_layout = QVBoxLayout(box)
+            label = QLabel(text)
+            label.setWordWrap(True)
+            box_layout.addWidget(label, 1)
+            button = QPushButton(f"{title}  →")
+            button.clicked.connect(slot)
+            box_layout.addWidget(button)
+            self._mode_buttons[mode] = button
+            row.addWidget(box)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(2)
+        return page
+
+    def choose_point_mode(self) -> None:
+        """Mode "Corresponding point": the two steps with the clicks."""
+        self._goto(PAGE_POINTS)
+
+    def choose_track_mode(self) -> None:
+        """Mode "Corresponding track positions"."""
+        self._track_page.activate()
+        self._goto(PAGE_TRACKS)
+
+    def mode(self) -> str:
+        """The mode that is on screen, or ``""`` on the first view."""
+        index = self._stack.currentIndex()
+        if index == PAGE_TRACKS:
+            return MODE_TRACKS
+        return MODE_POINT if index in (PAGE_POINTS, PAGE_CALIBRATE) else ""
 
     # ---- Keyboard shortcut dispatchers ------------------------------------
 
     def _on_shortcut_r(self) -> None:
-        if self._stack.currentIndex() == 0:
+        if self._stack.currentIndex() == PAGE_POINTS:
             self._ref_mode_btn.toggle()
-        else:
+        elif self._stack.currentIndex() == PAGE_CALIBRATE:
             self._show_geopoint_chk.toggle()
 
     def _on_shortcut_m(self) -> None:
-        if self._stack.currentIndex() == 0:
+        if self._stack.currentIndex() == PAGE_POINTS:
             self._p1_magnifier_chk.toggle()
-        else:
+        elif self._stack.currentIndex() == PAGE_CALIBRATE:
             self._magnifier_chk.toggle()
 
     def _on_shortcut_l(self) -> None:
@@ -1469,6 +1577,10 @@ class BambiCorrectionWizard(QDialog):
         layout.addWidget(info)
 
         nav = QHBoxLayout()
+        mode_btn = QPushButton("←  Mode")
+        mode_btn.setToolTip("Back to choosing how the correction is found.")
+        mode_btn.clicked.connect(lambda: self._goto(PAGE_MODE))
+        nav.addWidget(mode_btn)
         nav.addStretch()
         self._p1_next_btn = QPushButton("Next: Calibration  →")
         self._p1_next_btn.setEnabled(False)
@@ -1844,9 +1956,27 @@ class BambiCorrectionWizard(QDialog):
         self._raw_texture_data = raw_texture_data
         self._dem_loading_widget.hide()
         self._check_page1_ready()
+        self._hand_terrain_to_track_page()
+
+    def _hand_terrain_to_track_page(self) -> None:
+        """The other mode works on the same terrain model: its triangles
+        (for the ALFS integrals) and its ray caster."""
+        from .core import flight_viewer as fv
+
+        data = self._raw_mesh_data
+        try:
+            dem = fv.DemData(
+                np.asarray(data.vertices, np.float32).reshape(-1, 3),
+                np.asarray(data.indices, np.uint32).reshape(-1, 3),
+                np.zeros((0, 3), np.float32))
+        except Exception as exc:  # noqa: BLE001 - said on that page
+            self._track_page.terrain_failed(str(exc))
+            return
+        self._track_page.set_terrain(dem, self._ray_caster)
 
     def _on_dem_error(self, msg: str) -> None:
         self._dem_loading_widget.hide()
+        self._track_page.terrain_failed(msg)
         QMessageBox.critical(
             self, "DEM Load Error",
             f"Failed to load the DEM:\n{msg}\n\n"
@@ -1914,6 +2044,8 @@ class BambiCorrectionWizard(QDialog):
         titles = [
             "Step 1 of 2  -  Select Corresponding Ground Points",
             "Step 2 of 2  -  Calibrate Correction & Light Field Preview",
+            "Correction Wizard  -  Choose the Mode",
+            "Corresponding Track Positions  -  Animals That Stood Still",
         ]
         self._step_label.setText(titles[index])
         self._stack.setCurrentIndex(index)
@@ -1955,11 +2087,15 @@ class BambiCorrectionWizard(QDialog):
             return None
         return images[frame_idx]
 
-    def _build_camera(self, frame_type: str, frame_idx: int, correction: dict):
+    def _build_camera(self, frame_type: str, frame_idx: int, correction: dict,
+                      aspect_ratio: float = 1.0):
         """Build a Camera from pose data and correction.  Returns Camera or raises.
 
         Single source: :func:`core.camera_pose.build_camera` (mirrors
         alfspy's ``get_camera_for_frame``, 1× rotation correction).
+
+        :param aspect_ratio: width over height of the frame the camera
+            took - the frames are only square by default
         """
         from .core.camera_pose import build_camera
 
@@ -1970,7 +2106,7 @@ class BambiCorrectionWizard(QDialog):
             )
         return build_camera(
             pose, correction['translation'], correction['rotation'],
-            aspect_ratio=1.0)
+            aspect_ratio=aspect_ratio)
 
     def _geo_ref_pt(
         self, side: int, correction: dict,
@@ -1992,7 +2128,9 @@ class BambiCorrectionWizard(QDialog):
         img_w, img_h = self._img_size[side]
 
         try:
-            cam = self._build_camera(ft, fi, correction)
+            cam = self._build_camera(
+                ft, fi, correction,
+                aspect_ratio=(img_w / img_h) if img_h else 1.0)
         except Exception:
             return None
 
@@ -2327,6 +2465,8 @@ class BambiCorrectionWizard(QDialog):
                         'location': pose.get('location', [0.0, 0.0, 0.0]),
                         'rotation': pose.get('rotation', [0.0, 0.0, 0.0]),
                         'fovy': pose.get('fovy', 50.0),
+                        # what the heading is measured from (core.grid_north)
+                        'grid_convergence': pose.get('grid_convergence', 0.0),
                     })
                     break   # use first available type for each index
         return frames_info
@@ -2487,8 +2627,8 @@ class BambiCorrectionWizard(QDialog):
             try:
                 with open(path, 'r', encoding='utf-8') as fh:
                     return json.load(fh)
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem(f"The correction file {path} could not be read; the wizard starts without it")
         return {}
 
     def _write_correction_json(self, data: dict) -> None:
@@ -2610,14 +2750,28 @@ class BambiCorrectionWizard(QDialog):
 
         dlg.exec()
 
-    def closeEvent(self, event) -> None:
-        self._plot_timer.stop()
-        for worker in (self._dem_worker, self._probe_worker, self._render_worker):
-            if worker is not None and worker.isRunning():
-                worker.quit()
-                worker.wait(3000)
+    def _refuse(self) -> None:
+        if self._refusal is None or self._closed_once:
+            return
+        box, title, text = self._refusal
+        self._refusal = None
+        box(self, title, text)
+        self.reject()
+
+    def _when_closed(self) -> None:
+        # a wizard that could not open has built none of this
+        timer = getattr(self, "_plot_timer", None)
+        if timer is not None:
+            timer.stop()
+        page = getattr(self, "_track_page", None)
+        if page is not None:
+            page.shutdown()
+        from .gui_utils import let_thread_finish
+        for name in ("_dem_worker", "_probe_worker", "_render_worker"):
+            # Still running after the wait: left to end by itself, not
+            # destroyed with the window.
+            let_thread_finish(getattr(self, name, None), wait_ms=3000)
         self._tri_mesh = None
         self._ray_caster = None
         self._raw_mesh_data = None
         self._raw_texture_data = None
-        super().closeEvent(event)

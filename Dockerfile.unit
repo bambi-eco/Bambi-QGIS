@@ -10,33 +10,22 @@ WORKDIR /workspace
 # source code" from deep inside torch.
 ENV PYTHONPYCACHEPREFIX=/tmp/pycache
 
-# Minimal system libraries for the rasterio and opencv-python-headless
-# wheels (slim base image lacks them).
+# System libraries: what the rasterio and opencv wheels need (the slim base
+# image lacks them), and Mesa's software OpenGL - the render tests draw with
+# it through EGL, without a display or a graphics card (tests/software_gl.py).
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
     libexpat1 \
-    libglib2.0-0 && \
+    libglib2.0-0 \
+    libgl1 \
+    libglx-mesa0 \
+    libgl1-mesa-dri \
+    libegl1 \
+    libsm6 \
+    libxext6 \
+    libxrender1 \
+    libgomp1 && \
     rm -rf /var/lib/apt/lists/*
-
-# Unit test dependencies: pytest + the scientific stack used by the
-# pure-logic plugin code (the qgis package itself is stubbed by
-# tests/qgis_stub.py, so no QGIS installation is needed).
-# rasterio + shapely enable the real DEM merge/clip/reproject/mesh tests;
-# opencv-python-headless enables the camera-calibration math tests.
-RUN pip install --no-cache-dir \
-    pytest \
-    pytest-cov \
-    numpy \
-    scipy \
-    pyproj \
-    gltflib \
-    requests \
-    rasterio \
-    shapely \
-    opencv-python-headless \
-    geopandas \
-    fiona \
-    simplekml
 
 # CPU-only PyTorch, for the classification head tests. The heads are
 # TorchScript archives, so the tests build a real one and load it through
@@ -47,7 +36,26 @@ RUN pip install --no-cache-dir \
 # The CPU index keeps this to ~200 MB instead of pulling the CUDA stack.
 RUN pip install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cpu \
-    torch
+    torch==2.11.0 torchvision==0.26.0
+
+# The two BAMBI packages, at the tags the plugin's Dependency Manager installs
+# (core/dependency_ops.py: ALFS_PY_TAG, BAMBI_DETECTION_TAG), for the tests of
+# the camera model, the render steps and the engine contract. They bring
+# opencv, trimesh, rtree, pillow, rasterio, shapely, geopandas and scipy in
+# the versions a user gets.
+RUN pip install --no-cache-dir \
+    "AlfsPy[moderngl,embree] @ https://github.com/bambi-eco/alfs_py/archive/refs/tags/v3.1.0.zip" \
+    "bambi-detection @ https://github.com/bambi-eco/bambi_detection/archive/refs/tags/v1.2.1.zip"
+
+# The rest: pytest and what the tests use beyond the above (the qgis package
+# itself is stubbed by tests/qgis_stub.py, so no QGIS installation is needed).
+RUN pip install --no-cache-dir \
+    pytest \
+    pytest-cov \
+    pyproj \
+    requests \
+    fiona \
+    simplekml
 
 # Code is mounted at runtime via docker-compose volume - no COPY needed.
 CMD ["bash", "run_tests.sh"]

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Exporter tests (EXCHANGE_FORMAT_PLAN.md §8.1).
+"""Exporter tests.
 
 Three things are checked for every format: that internal ids never leak (they
 are sparse and negative), that enum values arrive as labels rather than
@@ -122,7 +122,7 @@ def test_export_without_a_store_is_refused(tmp_path):
 def test_registry_lists_every_format():
     assert set(exporters.EXPORTERS) == {
         "coco", "yolo", "mot", "trex", "geojson", "geojson_segmentation",
-        "camtrap", "dwca"}
+        "camtrap", "dwca", "custom"}
 
 
 def test_the_two_geojson_formats_say_what_they_hold():
@@ -316,13 +316,102 @@ def test_yolo_copies_nothing_it_was_not_asked_for(survey, tmp_path):
 # MOT
 # ---------------------------------------------------------------------------
 
+def _gt(folder):
+    with open(os.path.join(folder, "gt", "gt.txt"), encoding="utf-8") as fh:
+        return [line.rstrip("\n").split(",") for line in fh]
+
+
+def _seqinfo(folder):
+    import configparser
+
+    parser = configparser.ConfigParser()
+    parser.optionxform = str
+    parser.read(os.path.join(folder, "seqinfo.ini"), encoding="utf-8")
+    return dict(parser["Sequence"])
+
+
 def test_mot_frames_are_one_based(survey, tmp_path):
     folder = str(tmp_path / "mot")
     exporters.export_mot(survey, "t", folder)
-    with open(os.path.join(folder, "gt.txt"), encoding="utf-8") as fh:
-        first = fh.readline().split(",")
+    first = _gt(folder)[0]
     assert int(first[0]) == 1          # store frame 0
     assert float(first[4]) > 0         # width, not x2
+
+
+def test_mot_rows_are_ground_truth_rows(survey, tmp_path):
+    """frame,id,left,top,width,height,flag,class,visibility - nine columns.
+    The flag was the detector's confidence, the class counted from 0 (the
+    benchmark tools know 1 to 13 and refuse 0), and there was a tenth."""
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(survey, "t", folder)
+    rows = _gt(folder)
+
+    assert rows and all(len(row) == 9 for row in rows)
+    assert all(int(row[1]) >= 1 for row in rows)             # ids
+    assert {row[6] for row in rows} == {"1"}                 # evaluate it
+    assert {row[7] for row in rows} == {"1"}                 # the target class
+    assert {row[8] for row in rows} == {"1"}                 # fully visible
+
+
+def test_mot_is_laid_out_as_a_sequence(survey, tmp_path):
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(survey, "t", folder, include_images=False)
+
+    assert sorted(os.listdir(folder)) == ["attributes.csv", "gt",
+                                          "seqinfo.ini"]
+    assert os.listdir(os.path.join(folder, "gt")) == ["gt.txt"]
+
+
+def test_mot_seqinfo_describes_the_flight(survey, tmp_path):
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(survey, "t", folder, include_images=False)
+    info = _seqinfo(folder)
+
+    assert info["name"] == "mot"
+    assert info["imDir"] == "img1"
+    assert info["seqLength"] == "2"            # the flight's frames
+    assert info["frameRate"] == "1"            # they are a second apart
+    assert info["imExt"] == ".jpg"
+    assert "imWidth" not in info               # no frame to read it from
+
+
+def test_mot_seqinfo_names_the_image_size(survey, tmp_path):
+    import numpy as np
+    cv2 = pytest.importorskip("cv2")
+
+    frames = os.path.join(survey, "frames_t")
+    os.makedirs(frames)
+    for name in ("frame_000000.jpg", "frame_000001.jpg"):
+        cv2.imwrite(os.path.join(frames, name),
+                    np.zeros((512, 640, 3), dtype=np.uint8))
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(survey, "t", folder)
+    info = _seqinfo(folder)
+
+    assert (info["imWidth"], info["imHeight"]) == ("640", "512")
+
+
+def test_mot_frame_rate_falls_back_without_capture_times(survey, tmp_path):
+    with open(os.path.join(survey, "poses_t.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"images": [{"imagefile": "frame_000000.jpg"},
+                              {"imagefile": "frame_000001.jpg"}]}, fh)
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(survey, "t", folder, include_images=False)
+    assert _seqinfo(folder)["frameRate"] == "30"
+
+
+def test_mot_marks_a_kept_false_positive_as_a_distractor(survey, tmp_path):
+    """Flag 0 and class 8: what a tracker should neither find nor be
+    punished for finding."""
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(survey, "t", folder, include_not_an_animal=True)
+    rows = _gt(folder)
+
+    false = [row for row in rows if row[2] == "90.00"]
+    assert len(false) == 1 and (false[0][6], false[0][7]) == ("0", "8")
+    assert {(row[6], row[7]) for row in rows if row[2] != "90.00"} == \
+        {("1", "1")}
 
 
 def test_mot_sidecar_carries_what_the_columns_cannot(survey, tmp_path):
@@ -334,11 +423,16 @@ def test_mot_sidecar_carries_what_the_columns_cannot(survey, tmp_path):
     assert rows[0]["occlusion"] == "occluded"
 
 
-def test_mot_classes_file_is_written(survey, tmp_path):
+def test_mot_sidecar_keeps_the_detectors_confidence(survey, tmp_path):
+    """The column it used to sit in is the "evaluate this row" flag."""
     folder = str(tmp_path / "mot")
     exporters.export_mot(survey, "t", folder)
-    with open(os.path.join(folder, "classes.txt"), encoding="utf-8") as fh:
-        assert fh.readline().startswith("0 ")
+    with open(os.path.join(folder, "attributes.csv"), encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert [row["confidence"] for row in rows] == ["0.9000", "0.7000",
+                                                   "0.8000"]
+    assert [(row["frame"], row["id"]) for row in rows] == \
+        [(gt[0], gt[1]) for gt in _gt(folder)]
 
 
 def test_mot_omits_untracked_detections(survey, tmp_path):
@@ -553,7 +647,63 @@ def test_trex_round_trips_through_numpy(survey, tmp_path):
     written = exporters.export_trex_npz(survey, "t", folder)
     data = np.load(sorted(written)[0])
     assert list(data["frame"]) == [0, 1]
-    assert data["X"].shape == (2, 2)
+    assert data["poseX0"].shape == (2,) and data["poseY1"].shape == (2,)
+
+
+def test_trex_export_is_what_the_trex_import_reads(survey, tmp_path):
+    """"Closes the loop" - but it wrote X, Y, conf and cls, and the importer
+    reads detection_p, detection_class and pose points: importing an export
+    ended in a KeyError."""
+    from bambi_wildlife_detection.core import trex_tracklets
+
+    folder = str(tmp_path / "trex")
+    exporters.export_trex_npz(survey, "t", folder)
+
+    boxes, _size = trex_tracklets.read_tracklets(folder)
+
+    stored = common.load_detections(survey, "t", include_geo=False)
+    assert [(b["frame"], b["x1"], b["y1"], b["x2"], b["y2"])
+            for b in sorted(boxes, key=lambda b: (b["track_id"], b["frame"]))] \
+        == [(r["frame"], r["x1"], r["y1"], r["x2"], r["y2"])
+            for r in sorted(stored, key=lambda r: (r["track_id"], r["frame"]))]
+    assert {b["track_id"] for b in boxes} == {r["track_id"] for r in stored}
+    assert [b["confidence"] for b in boxes if b["frame"] == 1] == \
+        pytest.approx([0.8])
+
+
+def test_trex_classes_are_numbered_and_listed(survey, tmp_path):
+    """Internal species ids are sparse and can be negative; no id leaves."""
+    from bambi_wildlife_detection.core import trex_tracklets
+
+    folder = str(tmp_path / "trex")
+    exporters.export_trex_npz(survey, "t", folder, include_not_an_animal=True)
+    boxes, _size = trex_tracklets.read_tracklets(folder)
+
+    with open(os.path.join(folder, "classes.txt"), encoding="utf-8") as fh:
+        listed = dict(line.rstrip("\n").split(" ", 1) for line in fh)
+    assert sorted(int(index) for index in listed) == list(range(len(listed)))
+    assert "not-an-animal" in listed.values()
+    assert {b["class_id"] for b in boxes} == {int(i) for i in listed}
+
+
+def test_trex_export_names_the_frame_size_when_it_is_known(survey, tmp_path):
+    import numpy as np
+    cv2 = pytest.importorskip("cv2")
+
+    frames = os.path.join(survey, "frames_t")
+    os.makedirs(frames)
+    cv2.imwrite(os.path.join(frames, "frame_000000.png"),
+                np.zeros((512, 640, 3), dtype=np.uint8))
+    folder = str(tmp_path / "trex")
+    written = exporters.export_trex_npz(survey, "t", folder)
+    assert list(np.load(written[0])["video_size"]) == [640, 512]
+
+
+def test_trex_export_without_frames_leaves_the_size_out(survey, tmp_path):
+    import numpy as np
+
+    written = exporters.export_trex_npz(survey, "t", str(tmp_path / "trex"))
+    assert "video_size" not in np.load(written[0])
 
 
 def test_trex_without_tracks_is_refused(tmp_path):
@@ -586,8 +736,16 @@ def test_camtrap_observations_carry_species_and_fields(survey, tmp_path):
         rows = list(csv.DictReader(fh))
     animals = [r for r in rows if r["observationType"] == "animal"]
     assert animals[0]["scientificName"] == "Capreolus capreolus"
-    assert animals[0]["vernacularName"] == "roe deer"
-    assert animals[0]["occlusion"] == "occluded"
+    # a custom field has no column in the format: it is a tag
+    assert "occlusion:occluded" in animals[0]["observationTags"]
+    assert "collar:R-114" in animals[0]["observationTags"]
+    # ... and the working name is the taxon's vernacular name
+    with open(os.path.join(folder, "datapackage.json"),
+              encoding="utf-8") as fh:
+        taxa = {taxon["scientificName"]: taxon
+                for taxon in json.load(fh)["taxonomic"]}
+    assert taxa["Capreolus capreolus"]["vernacularNames"] == \
+        {"eng": "roe deer"}
 
 
 def test_camtrap_records_false_positives_as_blank(survey, tmp_path):
@@ -598,8 +756,10 @@ def test_camtrap_records_false_positives_as_blank(survey, tmp_path):
     with open(os.path.join(folder, "observations.csv"), encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
     blanks = [r for r in rows if r["observationType"] == "blank"]
-    assert len(blanks) == 1
-    assert blanks[0]["scientificName"] == ""
+    # the box, and the track it is the only box of
+    assert sorted(r["observationLevel"] for r in blanks) == ["event", "media"]
+    assert {r["scientificName"] for r in blanks} == {""}
+    assert {r["count"] for r in blanks} == {""}
 
 
 def test_camtrap_coordinates_are_latitude_longitude(survey, tmp_path):
@@ -608,9 +768,15 @@ def test_camtrap_coordinates_are_latitude_longitude(survey, tmp_path):
     exporters.export_camtrap_dp(survey, "t", folder, epsg=32633)
     with open(os.path.join(folder, "observations.csv"), encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
-    latitudes = [float(r["latitude"]) for r in rows if r["latitude"]]
-    assert all(-90 <= lat <= 90 for lat in latitudes)
+    latitudes = [float(tag.split(":", 1)[1])
+                 for r in rows for tag in r["observationTags"].split(" | ")
+                 if tag.startswith("latitude:")]
+    assert len(latitudes) == len(rows)
     assert all(45 < lat < 55 for lat in latitudes)     # UTM 33N, ~5300 km north
+    with open(os.path.join(folder, "deployments.csv"), encoding="utf-8") as fh:
+        deployment = next(csv.DictReader(fh))
+    assert 45 < float(deployment["latitude"]) < 55
+    assert 10 < float(deployment["longitude"]) < 20
 
 
 def test_camtrap_media_reference_the_frames(survey, tmp_path):
@@ -742,7 +908,7 @@ def test_dwca_refuses_when_nothing_is_identified(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Manual tracks reach the exports (§6.5)
+# Manual tracks reach the exports
 # ---------------------------------------------------------------------------
 
 def test_manual_tracks_are_exported_too(survey, tmp_path):
@@ -760,7 +926,7 @@ def test_manual_tracks_are_exported_too(survey, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Taxonomy: scientific names and GBIF keys (§8.1)
+# Taxonomy: scientific names and GBIF keys
 # ---------------------------------------------------------------------------
 
 def _set_taxonomy(root, species_id, scientific_name, rank="species", key=None):
@@ -848,9 +1014,15 @@ def test_camtrap_separates_scientific_from_vernacular(survey, tmp_path):
         rows = [r for r in csv.DictReader(fh)
                 if r["observationType"] == "animal"]
 
-    roe = [r for r in rows if r["vernacularName"] == "roe deer"][0]
-    assert roe["scientificName"] == "Capreolus capreolus"
+    assert "Capreolus capreolus" in {r["scientificName"] for r in rows}
+    with open(os.path.join(folder, "datapackage.json"),
+              encoding="utf-8") as fh:
+        taxa = {taxon["scientificName"]: taxon
+                for taxon in json.load(fh)["taxonomic"]}
+    roe = taxa["Capreolus capreolus"]
     assert roe["taxonID"] == "https://www.gbif.org/species/2440947"
+    assert roe["taxonRank"] == "species"
+    assert roe["vernacularNames"] == {"eng": "roe deer"}
 
 
 # ---------------------------------------------------------------------------
@@ -1002,8 +1174,10 @@ def test_trex_explains_an_empty_export(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_the_formats_that_can_carry_images_are_the_ones_that_name_them():
-    """GeoJSON and TRex reference no image, so the option would be a lie."""
-    assert exporters.SUPPORTS_IMAGES == {"coco", "yolo", "mot", "camtrap"}
+    """GeoJSON and TRex reference no image, so the option would be a lie.
+    A custom exporter is told the choice and copies the frames itself."""
+    assert exporters.SUPPORTS_IMAGES == {"coco", "yolo", "mot", "camtrap",
+                                         "custom"}
 
 
 def test_coco_puts_the_images_beside_the_json(survey, tmp_path):
@@ -1026,13 +1200,45 @@ def test_coco_without_images_writes_only_the_json(survey, tmp_path):
 
 
 def test_mot_fills_the_img1_folder(survey, tmp_path):
-    """MOTChallenge sequences keep their frames in img1."""
+    """MOTChallenge sequences keep their frames in img1, under the number
+    the ground truth knows them by."""
     _with_frames(survey)
     folder = str(tmp_path / "mot")
     exporters.export_mot(survey, "t", folder)
 
     assert sorted(os.listdir(os.path.join(folder, "img1"))) == [
-        "frame_000000.jpg", "frame_000001.jpg"]
+        "000001.jpg", "000002.jpg"]
+
+
+def test_mot_copies_every_frame_of_the_flight(survey, tmp_path):
+    """A sequence is its frames, with or without an animal on them: a
+    tracker run on img1 counts images, and its count has to be gt.txt's
+    frame number. Only the frames with a box were copied."""
+    names = [f"frame_{index:06d}.jpg" for index in range(5)]
+    _with_frames(survey, names=names)
+    with open(os.path.join(survey, "poses_t.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"images": [{"imagefile": name, "epoch": 1717000000 + i}
+                              for i, name in enumerate(names)]}, fh)
+    folder = str(tmp_path / "mot")
+    messages = []
+    exporters.export_mot(survey, "t", folder, log_fn=messages.append)
+
+    assert sorted(os.listdir(os.path.join(folder, "img1"))) == [
+        f"{number:06d}.jpg" for number in range(1, 6)]
+    assert _seqinfo(folder)["seqLength"] == "5"
+    assert {row[0] for row in _gt(folder)} == {"1", "2"}
+    assert any("copied 5 image" in m for m in messages)
+
+
+def test_mot_reports_frames_without_an_image(survey, tmp_path):
+    _with_frames(survey, names=("frame_000000.jpg",))
+    folder = str(tmp_path / "mot")
+    messages = []
+    exporters.export_mot(survey, "t", folder, log_fn=messages.append)
+
+    assert os.listdir(os.path.join(folder, "img1")) == ["000001.jpg"]
+    assert any("frame_000001.jpg" in m for m in messages)
 
 
 def test_mot_without_images_writes_no_img1(survey, tmp_path):
@@ -1041,7 +1247,7 @@ def test_mot_without_images_writes_no_img1(survey, tmp_path):
     exporters.export_mot(survey, "t", folder, include_images=False)
 
     assert not os.path.exists(os.path.join(folder, "img1"))
-    assert os.path.exists(os.path.join(folder, "gt.txt"))
+    assert os.path.exists(os.path.join(folder, "gt", "gt.txt"))
 
 
 def test_camtrap_media_paths_follow_the_files(survey, tmp_path):
@@ -1117,3 +1323,347 @@ def test_a_rerun_of_tracking_drops_the_previous_runs_track_ids(survey):
     assert {t for t in rows.values() if t is not None} == active
     assert len(active) == 1
     assert rows[ids[3]] is None            # only in the old run
+
+
+# ---------------------------------------------------------------------------
+# What is known about the animal travels with its boxes
+# ---------------------------------------------------------------------------
+#
+# The thermal detector calls every box "animal". Species, sex and age are
+# found later and per animal - the classifiers vote over a track, the
+# labelling tool and the inventory edit the track - so they are on the
+# track. The exporters read the boxes alone: a flight that had been
+# classified and checked by hand left as "animal" in every format, and
+# Darwin Core refused it for having no species.
+
+def _species_id(root, name):
+    project = store.open_store(store.project_path(root), store.PROJECT)
+    try:
+        return project.execute(
+            "SELECT species_id FROM species WHERE name = ?",
+            (name,)).fetchone()["species_id"]
+    finally:
+        project.close()
+
+
+def _name_track(root, track_id, species_id, **attributes):
+    conn = store.open_store(store.stage_path(root, store.TRACKS, "t"),
+                            store.TRACKS, "t")
+    conn.execute("UPDATE tracks SET species_id = ? WHERE track_id = ?",
+                 (species_id, track_id))
+    conn.commit()
+    conn.close()
+    for field, value in attributes.items():
+        track_store.set_track_attribute(root, "t", track_id, field, value)
+
+
+def _track_ids(root):
+    conn = store.open_store(store.stage_path(root, store.TRACKS, "t"),
+                            store.TRACKS, "t")
+    try:
+        return [row["track_id"] for row in conn.execute(
+            "SELECT track_id FROM tracks ORDER BY track_id")]
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def classified(tmp_path):
+    """Two animals the detector only called "animal", on three frames each,
+    and a box that belongs to no track. The first animal has since been
+    named: a female adult roe deer, approved by hand."""
+    root = str(tmp_path / "classified")
+    os.makedirs(root)
+    detection_store.record_detections(root, "t", [
+        {"frame": frame, "x1": 10.0 + 100 * animal, "y1": 20.0,
+         "x2": 30.0 + 100 * animal, "y2": 40.0, "confidence": 0.9,
+         "source_class": "0",
+         "attributes": json.dumps({"occlusion": 1}) if frame == 0 else None}
+        for animal in range(2) for frame in range(3)]
+        + [{"frame": 1, "x1": 400.0, "y1": 300.0, "x2": 420.0, "y2": 320.0,
+            "confidence": 0.4, "source_class": "0"}])
+    ids = [d["detection_id"] for d in track_store.load_detections(root, "t")]
+    track_store.record_georeference(root, "t", [
+        {"detection_id": i, "gx1": 500000.0 + n, "gy1": 5300000.0 + n,
+         "gz1": 400.0, "gx2": 500002.0 + n, "gy2": 5300002.0 + n,
+         "gz2": 400.0} for n, i in enumerate(ids)])
+    track_store.record_tracks(root, "t", [
+        {"track_id": 1 + n // 3, "detection_id": i}
+        for n, i in enumerate(ids[:6])])
+    first, _second = _track_ids(root)
+    # the seeded enums: sex 1 = female, age 1 = adult
+    _name_track(root, first, _species_id(root, "roe deer"),
+                sex=1, age=1, approved=True)
+    with open(os.path.join(root, "poses_t.json"), "w", encoding="utf-8") as fh:
+        json.dump({"images": [
+            {"imagefile": f"frame_{frame:06d}.jpg",
+             "timestamp": f"2024-05-29T16:26:4{frame}+02:00"}
+            for frame in range(3)]}, fh)
+    return root
+
+
+def _coco(root, tmp_path, **options):
+    path = str(tmp_path / "out" / "coco.json")
+    exporters.export_coco(root, "t", path, image_size=SIZE,
+                          include_images=False, **options)
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def test_a_box_is_a_box_of_its_animal():
+    roe = {"species_id": 4, "species": "roe deer", "attributes": {}}
+    assert common.box_species(0, roe) == 4               # "animal" says nothing
+    assert common.box_species(7, roe) == 4               # one animal, one species
+    assert common.box_species(common.NOT_AN_ANIMAL, roe) == \
+        common.NOT_AN_ANIMAL                             # a false box stays one
+    assert common.box_species(7, None) == 7              # no track: its own
+    false_track = {"species_id": common.NOT_AN_ANIMAL, "species": "",
+                   "attributes": {}}
+    assert common.box_species(0, false_track) == common.NOT_AN_ANIMAL
+
+
+def test_coco_names_the_species_of_the_animal(classified, tmp_path):
+    document = _coco(classified, tmp_path)
+
+    names = {c["id"]: c["name"] for c in document["categories"]}
+    by_track = {}
+    for annotation in document["annotations"]:
+        by_track.setdefault(annotation.get("track_id"), set()).add(
+            names[annotation["category_id"]])
+    first, second = _track_ids(classified)
+    assert by_track[first] == {"roe deer"}
+    assert by_track[second] == {"animal"}      # nobody has named it
+    assert by_track[None] == {"animal"}        # the box without a track
+
+
+def test_coco_carries_sex_age_and_the_approval(classified, tmp_path):
+    document = _coco(classified, tmp_path)
+    first, second = _track_ids(classified)
+    of_first = [a for a in document["annotations"]
+                if a.get("track_id") == first]
+
+    assert all(a["attributes"]["sex"] == "female" and
+               a["attributes"]["age"] == "adult" and
+               a["attributes"]["approved"] is True for a in of_first)
+    # ... beside the box's own fields
+    assert of_first[0]["attributes"]["occlusion"] == "occluded"
+    assert "occlusion" not in of_first[1]["attributes"]
+    assert all("attributes" not in a or "sex" not in a["attributes"]
+               for a in document["annotations"]
+               if a.get("track_id") == second and a["image_id"] != 0)
+
+
+def test_the_boxs_own_field_wins_over_the_animals(classified, tmp_path):
+    first, _second = _track_ids(classified)
+    track_store.set_track_attribute(classified, "t", first, "occlusion", 0)
+
+    document = _coco(classified, tmp_path)
+
+    of_first = sorted((a for a in document["annotations"]
+                       if a.get("track_id") == first),
+                      key=lambda a: a["image_id"])
+    assert of_first[0]["attributes"]["occlusion"] == "occluded"   # its own
+    assert of_first[1]["attributes"]["occlusion"] == "clear"      # the animal's
+
+
+def test_yolo_classes_are_the_animals_species(classified, tmp_path):
+    folder = str(tmp_path / "yolo")
+    exporters.export_yolo(classified, "t", folder, image_size=SIZE,
+                          include_images=False)
+    with open(os.path.join(folder, "data.yaml"), encoding="utf-8") as fh:
+        yaml_text = fh.read()
+    assert "animal" in yaml_text and "roe deer" in yaml_text
+    with open(os.path.join(folder, "labels", "frame_000002.txt"),
+              encoding="utf-8") as fh:
+        classes = sorted(line.split()[0] for line in fh)
+    assert classes == ["0", "1"]            # one box of each animal
+
+
+def test_the_mot_sidecar_says_who_the_animal_is(classified, tmp_path):
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(classified, "t", folder, include_images=False)
+    with open(os.path.join(folder, "attributes.csv"), encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    first, second = (str(i) for i in _track_ids(classified))
+
+    of_first = [row for row in rows if row["id"] == first]
+    assert {row["species"] for row in of_first} == {"roe deer"}
+    assert {(row["sex"], row["age"], row["approved"]) for row in of_first} \
+        == {("female", "adult", "true")}
+    of_second = [row for row in rows if row["id"] == second]
+    assert {(row["species"], row["sex"], row["approved"])
+            for row in of_second} == {("animal", "", "")}
+
+
+def test_the_mot_sidecar_survives_a_comma_in_a_name(classified, tmp_path):
+    """The cells were joined by hand: a comma in a species name or a field
+    shifted every column after it."""
+    project = store.open_store(store.project_path(classified), store.PROJECT)
+    project.execute("UPDATE species SET name = 'deer, roe' "
+                    "WHERE name = 'roe deer'")
+    project.commit()
+    project.close()
+
+    folder = str(tmp_path / "mot")
+    exporters.export_mot(classified, "t", folder, include_images=False)
+    with open(os.path.join(folder, "attributes.csv"), encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[0]["species"] == "deer, roe"
+    assert rows[0]["sex"] == "female"
+
+
+def test_geojson_points_and_tracks_describe_the_animal(classified, tmp_path):
+    points = str(tmp_path / "points.geojson")
+    lines = str(tmp_path / "tracks.geojson")
+    exporters.export_geojson(classified, "t", points, epsg=32633)
+    exporters.export_geojson(classified, "t", lines, epsg=32633,
+                             tracks_only=True)
+    first, second = _track_ids(classified)
+
+    with open(points, encoding="utf-8") as fh:
+        features = json.load(fh)["features"]
+    of_first = [f["properties"] for f in features
+                if f["properties"]["track_id"] == first]
+    assert {p["species"] for p in of_first} == {"roe deer"}
+    assert {p["sex"] for p in of_first} == {"female"}
+
+    with open(lines, encoding="utf-8") as fh:
+        tracks = {f["properties"]["track_id"]: f["properties"]
+                  for f in json.load(fh)["features"]}
+    assert tracks[first]["species"] == "roe deer"
+    assert (tracks[first]["sex"], tracks[first]["age"],
+            tracks[first]["approved"]) == ("female", "adult", True)
+    assert tracks[second]["species"] == "animal"
+    # a box's own field (the first one happened to be occluded) is not the
+    # track's
+    assert "occlusion" not in tracks[first]
+
+
+def test_camtrap_observations_name_the_animals_species(classified, tmp_path):
+    folder = str(tmp_path / "camtrap")
+    exporters.export_camtrap_dp(classified, "t", folder, epsg=32633,
+                                include_images=False)
+    with open(os.path.join(folder, "observations.csv"),
+              encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    first = _track_ids(classified)[0]
+    of_first = [row for row in rows
+                if row["eventID"].endswith(f"-track-{first}")]
+
+    assert sorted(row["observationLevel"] for row in of_first) == \
+        ["event", "media", "media", "media"]
+    assert {row["scientificName"] for row in of_first} == \
+        {"Capreolus capreolus"}
+    assert {(row["sex"], row["lifeStage"]) for row in of_first} == \
+        {("female", "adult")}
+
+
+def test_darwin_core_publishes_a_classified_animal(classified, tmp_path):
+    """It was held back "for having no species assigned": its boxes were
+    never anything but "animal"."""
+    folder = str(tmp_path / "dwca")
+    messages = []
+    exporters.export_darwin_core(classified, "t", folder, epsg=32633,
+                                 log_fn=messages.append)
+    with open(os.path.join(folder, "occurrence.txt"), encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh, delimiter="\t"))
+
+    assert len(rows) == 1
+    assert rows[0]["scientificName"] == "Capreolus capreolus"
+    assert rows[0]["sex"] == "female"
+    assert rows[0]["lifeStage"] == "adult"
+    assert rows[0]["identificationVerificationStatus"] == "verified"
+    assert rows[0]["occurrenceRemarks"] == ""       # nothing said twice
+    assert any("1 track(s) omitted for having no species" in m
+               for m in messages)
+
+
+def test_darwin_core_declares_the_new_terms(classified, tmp_path):
+    folder = str(tmp_path / "dwca")
+    exporters.export_darwin_core(classified, "t", folder, epsg=32633)
+    with open(os.path.join(folder, "meta.xml"), encoding="utf-8") as fh:
+        meta = fh.read()
+    assert 'term="http://rs.tdwg.org/dwc/terms/sex"' in meta
+    assert 'term="http://rs.tdwg.org/dwc/terms/lifeStage"' in meta
+
+
+def test_darwin_core_says_unverified_and_nothing_for_unknown(classified,
+                                                             tmp_path):
+    first, second = _track_ids(classified)
+    track_store.set_track_attribute(classified, "t", first, "approved", None)
+    _name_track(classified, second, _species_id(classified, "roe deer"),
+                sex=0, age=0)                    # both "unknown"
+
+    folder = str(tmp_path / "dwca")
+    exporters.export_darwin_core(classified, "t", folder, epsg=32633)
+    with open(os.path.join(folder, "occurrence.txt"), encoding="utf-8") as fh:
+        rows = {row["occurrenceID"].rsplit("-", 1)[1]: row
+                for row in csv.DictReader(fh, delimiter="\t")}
+
+    assert rows[str(first)]["identificationVerificationStatus"] == \
+        "unverified"
+    assert (rows[str(second)]["sex"], rows[str(second)]["lifeStage"]) == \
+        ("", "")
+
+
+def test_a_custom_track_field_goes_to_the_remarks(classified, tmp_path):
+    first = _track_ids(classified)[0]
+    track_store.set_track_attribute(classified, "t", first, "collar", "R-114")
+
+    folder = str(tmp_path / "dwca")
+    exporters.export_darwin_core(classified, "t", folder, epsg=32633)
+    with open(os.path.join(folder, "occurrence.txt"), encoding="utf-8") as fh:
+        row = next(csv.DictReader(fh, delimiter="\t"))
+    assert row["occurrenceRemarks"] == "collar=R-114"
+
+
+def test_a_track_marked_as_no_animal_leaves_the_training_exports(
+        classified, tmp_path):
+    """Its boxes still say "animal": they were exported as animals to train
+    on."""
+    _first, second = _track_ids(classified)
+    _name_track(classified, second, common.NOT_AN_ANIMAL)
+
+    document = _coco(classified, tmp_path)
+    assert {a.get("track_id") for a in document["annotations"]} == \
+        {_first, None}
+    assert "not-an-animal" not in {
+        c["name"] for c in document["categories"]}
+
+    kept = _coco(classified, tmp_path, include_not_an_animal=True)
+    names = {c["id"]: c["name"] for c in kept["categories"]}
+    assert {names[a["category_id"]] for a in kept["annotations"]
+            if a.get("track_id") == second} == {"not-an-animal"}
+
+
+def test_one_false_box_in_a_track_stays_false(classified, tmp_path):
+    first = _track_ids(classified)[0]
+    conn = store.open_store(store.stage_path(classified, store.DETECTIONS, "t"),
+                            store.DETECTIONS, "t")
+    conn.execute("UPDATE detections SET species_id = ? WHERE frame = 1 "
+                 "AND x1 = 10.0", (common.NOT_AN_ANIMAL,))
+    conn.commit()
+    conn.close()
+
+    document = _coco(classified, tmp_path)
+    of_first = [a for a in document["annotations"]
+                if a.get("track_id") == first]
+    assert sorted(a["image_id"] for a in of_first) == [0, 2]
+
+
+def test_without_a_name_the_boxes_decide_together(classified, tmp_path):
+    """Nobody named the second animal, but the detector called two of its
+    three boxes chamois: it is a chamois on all three."""
+    _first, second = _track_ids(classified)
+    chamois = _species_id(classified, "chamois")
+    conn = store.open_store(store.stage_path(classified, store.DETECTIONS, "t"),
+                            store.DETECTIONS, "t")
+    conn.execute("UPDATE detections SET species_id = ? WHERE x1 = 110.0 "
+                 "AND frame IN (0, 1)", (chamois,))
+    conn.commit()
+    conn.close()
+
+    document = _coco(classified, tmp_path)
+    names = {c["id"]: c["name"] for c in document["categories"]}
+    assert [names[a["category_id"]] for a in document["annotations"]
+            if a.get("track_id") == second] == ["chamois"] * 3

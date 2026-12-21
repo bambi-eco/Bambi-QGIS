@@ -460,3 +460,238 @@ class TestMultiProject:
         assert result["total_count"] == 4
         # A lone project keeps its plain transect names (no project prefix).
         assert {t["name"] for t in result["transects"]} == {"North", "Transect 2"}
+
+
+class TestFlightsWithoutAnimals:
+    """A flight on which nothing was found was still flown: its ground counts,
+    with zero animals. The step used to refuse such a flight, and a survey
+    without its empty flights has too high a density."""
+
+    def _two_flights(self, flight, tmp_path):
+        folder2 = tmp_path / "target2"
+        dem2 = _write_second_flight(str(folder2), origin=(600000.0, 5100000.0))
+        config = dict(flight)
+        config["survey"] = dict(flight["survey"])
+        config["survey"]["flights"] = list(flight["survey"]["flights"]) + [
+            {"name": "target2", "target_folder": str(folder2),
+             "epsg": 32633, "dem": dem2}]
+        return config, str(folder2)
+
+    def _searched(self, folder, classes=()):
+        """Detection ran on the flight and left these boxes."""
+        from bambi_wildlife_detection.core import detection_store
+
+        detection_store.record_detections(folder, "t", [
+            {"frame": 3, "x1": 1.0, "y1": 1.0, "x2": 2.0, "y2": 2.0,
+             "confidence": 0.9, "source_class": cls} for cls in classes])
+
+    def test_a_flight_on_which_nothing_was_detected_is_pooled(
+            self, processor, flight, tmp_path):
+        config, folder2 = self._two_flights(flight, tmp_path)
+        self._searched(folder2)
+        # no tracks, so "Calculate Track Perpendicular" never ran there
+        os.remove(os.path.join(folder2, "flight_route_t",
+                               "perpendicular_tracks_t.json"))
+        log = []
+
+        processor.run_population_estimation(config, log_fn=log.append)
+
+        result = _estimate(flight)
+        assert result["n_projects"] == 2
+        assert result["n_transects"] == 4
+        assert result["total_count"] == 4               # the first flight's
+        assert result["total_ha"] == pytest.approx(1.68, rel=1e-6)
+        # half the density of the first flight alone (4 / 0.84 ha)
+        assert result["estimates"]["naive"]["density_per_100ha"] == \
+            pytest.approx(4 / 1.68 * 100.0, rel=1e-6)
+        empty = [p for p in result["projects"] if p["name"] == "target2"][0]
+        assert empty["total_count"] == 0 and empty["n_transects"] == 2
+        assert any("No animals were detected on this flight" in line
+                   for line in log)
+
+    def test_false_positives_alone_are_no_animals(self, processor, flight,
+                                                  tmp_path):
+        """Every box of the flight was labelled "not an animal"."""
+        from bambi_wildlife_detection.core import analytics_source
+
+        config, folder2 = self._two_flights(flight, tmp_path)
+        self._searched(folder2, classes=("0", "0"))
+        conn = store.open_store(
+            store.stage_path(folder2, store.DETECTIONS, "t"),
+            store.DETECTIONS, "t")
+        with store.transaction(conn):
+            conn.execute("UPDATE detections SET species_id = ?",
+                         (store.NOT_AN_ANIMAL_SPECIES_ID,))
+        conn.close()
+        assert analytics_source.has_no_animals(folder2, "t")
+
+        processor.run_population_estimation(config)
+
+        assert _estimate(flight)["total_count"] == 4
+        assert _estimate(flight)["n_transects"] == 4
+
+    def test_a_flight_that_was_never_searched_is_still_refused(
+            self, processor, flight, tmp_path):
+        """No detection store: nobody looked, so "zero animals" is not known."""
+        config, folder2 = self._two_flights(flight, tmp_path)
+        os.remove(os.path.join(folder2, "flight_route_t",
+                               "perpendicular_tracks_t.json"))
+
+        with pytest.raises(FileNotFoundError, match="Track Perpendicular"):
+            processor.run_population_estimation(config)
+
+    def test_animals_without_perpendicular_distances_are_still_refused(
+            self, processor, flight, tmp_path):
+        """Animals were found, but the step that places them did not run."""
+        from bambi_wildlife_detection.core import analytics_source
+
+        config, folder2 = self._two_flights(flight, tmp_path)
+        self._searched(folder2, classes=("0",))
+        assert not analytics_source.has_no_animals(folder2, "t")
+        os.remove(os.path.join(folder2, "flight_route_t",
+                               "perpendicular_tracks_t.json"))
+
+        with pytest.raises(FileNotFoundError, match="Track Perpendicular"):
+            processor.run_population_estimation(config)
+
+    def test_a_flight_whose_tracks_all_lie_elsewhere_counts_zero(
+            self, processor, flight, tmp_path):
+        """No track is left once those outside the monitored ground are
+        dropped - the ground was still monitored."""
+        config, folder2 = self._two_flights(flight, tmp_path)
+        path = os.path.join(folder2, "flight_route_t",
+                            "perpendicular_tracks_t.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"crs": "EPSG:32633", "total_tracks": 0, "tracks": []},
+                      fh)
+        log = []
+
+        processor.run_population_estimation(config, log_fn=log.append)
+
+        assert _estimate(flight)["total_count"] == 4
+        assert _estimate(flight)["n_transects"] == 4
+        assert any("count with zero animals" in line for line in log)
+
+    def test_a_survey_without_any_animal_has_density_zero(self, processor,
+                                                          flight):
+        path = os.path.join(flight["target_folder"], "flight_route_t",
+                            "perpendicular_tracks_t.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"tracks": []}, fh)
+
+        processor.run_population_estimation(flight)
+
+        result = _estimate(flight)
+        assert result["total_count"] == 0
+        assert result["estimates"]["naive"]["density_per_100ha"] == 0.0
+
+
+class TestWhatIsCounted:
+    """The estimate counts what the survey counts, as what it is now."""
+
+    @staticmethod
+    def _stores(folder):
+        """Five tracks of one box each, as the perpendicular file lists
+        them; the detector called track 3 chamois and the others roe deer.
+        The file's own ``class_id`` - 1 for track 3, 0 for the rest - is
+        from before the classes were mapped."""
+        from bambi_wildlife_detection.core import (
+            detection_store, label_store, track_store)
+
+        label_store.vocabulary(folder, create=True)
+        names = label_store.vocabulary(folder)["species_by_name"]
+        project = store.open_store(store.project_path(folder), store.PROJECT)
+        source_id = detection_store.ensure_source(
+            project, detection_store.DETECTOR)
+        project.executemany(
+            "INSERT INTO class_mapping (source_id, source_class, species_id) "
+            "VALUES (?, ?, ?)",
+            [(source_id, "roe", names["roe deer"]),
+             (source_id, "chamois", names["chamois"])])
+        project.commit()
+        project.close()
+        detection_store.record_detections(folder, "t", [
+            {"frame": n, "x1": 10.0 * n, "y1": 1.0, "x2": 10.0 * n + 4,
+             "y2": 5.0, "confidence": 0.9,
+             "source_class": "chamois" if n == 2 else "roe"}
+            for n in range(5)])
+        ids = [d["detection_id"] for d in sorted(
+            track_store.load_detections(folder, "t"),
+            key=lambda d: d["frame"])]
+        track_store.record_tracks(folder, "t", [
+            {"track_id": n + 1, "detection_id": i}
+            for n, i in enumerate(ids)])
+        return ids
+
+    def test_a_species_is_what_the_animal_is_now(self, processor, flight):
+        """The file calls track 3 species 1 and the others 0; the store
+        calls the others roe deer (1) and track 3 chamois."""
+        self._stores(flight["target_folder"])
+        flight["survey"]["species"] = ["roe deer"]
+
+        processor.run_population_estimation(flight)
+
+        result = _estimate(flight)
+        assert result["n_tracks"] == 4               # it was 1: track 3
+        assert result["total_count"] == 3            # 1, 2 and 4; 5 outside
+        tracks = _read_csv(os.path.join(
+            flight["target_folder"], "analytics_t", "population_tracks.csv"))
+        assert [row["track_id"] for row in tracks] == ["1", "2", "4", "5"]
+
+    def test_a_false_positive_marked_since_is_left_out(
+            self, processor, flight):
+        folder = flight["target_folder"]
+        self._stores(folder)
+        conn = store.open_store(
+            store.stage_path(folder, store.TRACKS, "t"), store.TRACKS, "t")
+        conn.execute("UPDATE tracks SET species_id = ? WHERE track_id = 1",
+                     (store.NOT_AN_ANIMAL_SPECIES_ID,))
+        conn.commit()
+        conn.close()
+        log = []
+
+        processor.run_population_estimation(flight, log_fn=log.append)
+
+        assert _estimate(flight)["n_tracks"] == 4
+        assert _estimate(flight)["total_count"] == 3
+        assert any("not-an-animal" in line for line in log)
+
+    def test_boxes_are_counted_when_the_survey_counts_boxes(self, processor,
+                                                            flight):
+        folder = flight["target_folder"]
+        origin = [500000.0, 5000000.0, 0.0]
+        boxes = [{"det_idx": n + 1, "frame": frame, "class_id": 0,
+                  "distance_m": abs(dy),
+                  "detection_center": [origin[0] + x, origin[1] + y + dy, 0.0]}
+                 for n, (frame, x, y, dy) in enumerate([
+                     (5, 50.0, 0.0, 5.0), (6, 60.0, 0.0, 4.0),
+                     (7, 70.0, 0.0, -3.0), (25, 60.0, 100.0, 4.0)])]
+        with open(os.path.join(folder, "flight_route_t",
+                               "perpendicular_t.json"), "w") as fh:
+            json.dump({"perpendiculas": boxes}, fh)
+        flight["survey"]["source"] = "detections"
+        log = []
+
+        processor.run_population_estimation(flight, log_fn=log.append)
+
+        result = _estimate(flight)
+        assert result["source"] == "detections"
+        assert result["n_tracks"] == 4 and result["total_count"] == 4
+        by_name = {t["name"]: t["count"] for t in result["transects"]}
+        assert by_name == {"North": 3, "Transect 2": 1}
+        tracks = _read_csv(os.path.join(
+            folder, "analytics_t", "population_tracks.csv"))
+        assert [(row["track_id"], row["detection_id"]) for row in tracks] == [
+            ("", "1"), ("", "2"), ("", "3"), ("", "4")]
+        assert any("4 box(es)" in line for line in log)
+
+    def test_counting_boxes_needs_the_distances_of_the_boxes(
+            self, processor, flight):
+        flight["survey"]["source"] = "detections"
+        with pytest.raises(FileNotFoundError,
+                           match="'Calculate Perpendicular'"):
+            processor.run_population_estimation(flight)
+
+    def test_animals_are_the_default(self, processor, flight):
+        processor.run_population_estimation(flight)
+        assert _estimate(flight)["source"] == "tracks"

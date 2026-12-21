@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Custom implementations of the detection, tracking and classification
-stages (9.0.0).
+"""Custom implementations of the detection, tracking, embedding and
+classification stages, of the import of detections and tracks made
+elsewhere, and of the export in a format of one's own (9.0.0; embedding,
+import and export 9.1.0).
 
 A custom implementation is **one ``.py`` file with a class** that follows
 the interface below. The file does not have to stand alone: its folder is
@@ -101,6 +103,74 @@ per-frame GeoTIFFs or the ALFS light-field integrals;
 ``context.projection`` says which ("perspective" / "orthographic" /
 "alfs").
 
+**Embedder** - what turns a cut-out animal into the vector the
+classifiers read (step C1), in place of DINOv3::
+
+    run(crops, items) -> an (N, D) float array, one row per crop
+
+``crops`` is a list of ``H x W x 3`` RGB ``uint8`` arrays, cut and padded
+as the Classification tab says (crop size, padding, letterbox, projection);
+``items`` is one dict per crop with ``detection_id``, ``track_id``,
+``frame`` and ``box`` (the pixel box). Every vector must have the same
+width D and be finite. ``setup`` may return ``dim`` (D; otherwise the
+plugin finds it out with one black crop) and ``batch_size`` (how many
+crops ``run`` is handed at most; default: the tab's batch size).
+
+The vectors are stored as DINOv3's are, per frame, and recorded under the
+file's name and hash - so a changed file starts a new run instead of
+mixing two models' vectors. The published classifiers were trained on
+DINOv3 and cannot read anything else: with a custom embedder every
+classifier has to be one of your own, trained on its vectors (a
+TorchScript file, or a custom classifier with ``input: "embeddings"``).
+
+**Importer** - detections, or whole tracks, made by another tool, read
+from whatever that tool wrote (as the TRex import does for TRex)::
+
+    run(source, frames) -> [row, ...]
+                           or {"detections": [row, ...],
+                               "raw_size": (width, height)}
+
+``source`` is the file or folder chosen next to the importer; ``frames``
+the extracted frames as :class:`Frame` objects (index, path, timestamp,
+pose), to translate the other tool's own frame names or times into frame
+indices. A row is a dict::
+
+    frame        index of the extracted frame the box is on
+    x1 y1 x2 y2  the box in pixels
+    confidence   0 - 1 (default 1)
+    class        what it is - a name (default "animal")
+    track_id     the track it belongs to; leave out (or None) for a box
+                 of no track
+
+or the same as a tuple ``(frame, x1, y1, x2, y2, confidence, class,
+track_id)``, the last three optional. With a ``track_id`` on any row the
+import records the tracks as well - they become the flight's tracks, as a
+tracker's would; without, only the boxes are imported and any tracker can
+run on them. ``setup`` may return ``space``: ``"frames"`` (default: the
+boxes are in the pixels of the extracted frames) or ``"raw"`` (in the
+pixels of the raw video; the plugin undistorts them with the camera's
+calibration, and ``run`` then has to say the video's size as
+``raw_size``). The boxes are placed on the ground by the Geo-Reference
+step, as every other box.
+
+**Exporter** - the detections, tracks and segmentation masks of a flight
+written in a format of your own::
+
+    run(data, output)
+
+``output`` is a folder that exists and is the exporter's to fill.
+``data`` is everything the built-in formats are made from, as plain
+Python (``core.exporters.custom``): ``flight`` (name, folder, camera,
+crs), ``frames`` (index, file, path, timestamp), ``frame_size``,
+``species``, ``detections`` (id, frame, pixel ``box``, confidence,
+species, track_id, attributes, ``world`` corners, ``lonlat``), ``tracks``
+(id, species, attributes, detection_ids, first and last frame),
+``segmentations`` (id, detection_id, frame, ``polygon`` in pixels,
+``world`` and ``lonlat`` rings, attributes) and ``options``
+(include_images, include_not_an_animal). Species and enum values are
+names, never ids. ``setup`` may return ``name``, what the format is
+called in the log.
+
 Camera extrinsics
 -----------------
 Every kind is told where the camera was: a detector's ``frame.pose``, each
@@ -142,6 +212,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from . import quiet
 
 #: Version of the interface described above.
 API_VERSION = 1
@@ -149,7 +220,10 @@ API_VERSION = 1
 DETECTOR = "detector"
 TRACKER = "tracker"
 CLASSIFIER = "classifier"
-KINDS = (DETECTOR, TRACKER, CLASSIFIER)
+EMBEDDER = "embedder"
+IMPORTER = "importer"
+EXPORTER = "exporter"
+KINDS = (DETECTOR, TRACKER, CLASSIFIER, EMBEDDER, IMPORTER, EXPORTER)
 
 THERMAL, RGB, MATCHED = "thermal", "rgb", "matched"
 #: The inputs a kind can be asked to work on.
@@ -157,11 +231,18 @@ CAMERAS = {
     DETECTOR: (THERMAL, RGB),
     TRACKER: (THERMAL, RGB),
     CLASSIFIER: (THERMAL, RGB, MATCHED),
+    EMBEDDER: (THERMAL, RGB),
+    IMPORTER: (THERMAL, RGB),
+    EXPORTER: (THERMAL, RGB),
 }
 
 INPUT_EMBEDDINGS, INPUT_CROPS = "embeddings", "crops"
 LEVEL_FRAME, LEVEL_TRACK = "frame", "track"
 SPACE_GEO, SPACE_PIXEL = "geo", "pixel"
+#: Where an importer's boxes are: the extracted frames, or the raw video.
+IMPORT_FRAMES, IMPORT_RAW = "frames", "raw"
+#: What an imported box is when its row does not say.
+IMPORT_CLASS = "animal"
 
 #: Methods a class needs to count as an implementation of a kind (a
 #: classifier needs ``run`` or ``run_track``, checked against its level).
@@ -169,6 +250,9 @@ _REQUIRED = {
     DETECTOR: ("setup", "run"),
     TRACKER: ("setup",),              # plus update (online) or run (offline)
     CLASSIFIER: ("setup",),
+    EMBEDDER: ("setup", "run"),
+    IMPORTER: ("setup", "run"),
+    EXPORTER: ("setup", "run"),
 }
 
 #: The source value that selects a custom implementation in a model spec.
@@ -215,9 +299,9 @@ def make_pose(meta: dict, correction: Optional[dict] = None,
     """
     meta = meta or {}
     correction = correction or {}
-    location = tuple(float(v) for v in
-                     (list(meta.get("location") or [0.0, 0.0, 0.0])
-                      + [0.0, 0.0, 0.0])[:3])
+    padded = list(meta.get("location") or [0.0, 0.0, 0.0])
+    padded.extend([0.0, 0.0, 0.0])
+    location = tuple(float(v) for v in padded[:3])
     rotation = tuple(float(v) for v in (meta.get("rotation") or [0, 0, 0]))
     fovy = meta.get("fovy", 50.0)
     if isinstance(fovy, (list, tuple)):
@@ -292,8 +376,7 @@ class Context:
 
 def is_custom(spec: Optional[dict]) -> bool:
     """True when a model spec selects a custom implementation."""
-    return bool(spec) and (spec.get("source") == SOURCE
-                           or spec.get("model") == SOURCE)
+    return bool(spec) and SOURCE in (spec.get("source"), spec.get("model"))
 
 
 def parse_options(text) -> Dict[str, Any]:
@@ -407,13 +490,13 @@ def _candidates(module, kind: str) -> List[type]:
             continue                       # imported, not defined here
         if not all(callable(getattr(obj, m, None)) for m in _REQUIRED[kind]):
             continue
-        if kind == CLASSIFIER and not (
-                callable(getattr(obj, "run", None))
-                or callable(getattr(obj, "run_track", None))):
+        if kind == CLASSIFIER and not any(
+                callable(getattr(obj, name, None))
+                for name in ("run", "run_track")):
             continue
-        if kind == TRACKER and not (
-                callable(getattr(obj, "update", None))
-                or callable(getattr(obj, "run", None))):
+        if kind == TRACKER and not any(
+                callable(getattr(obj, name, None))
+                for name in ("update", "run")):
             continue
         declared = getattr(obj, "BAMBI_KIND", None)
         if declared and declared != kind:
@@ -482,18 +565,18 @@ def load_class(path: str, class_name: str, kind: str) -> type:
         for cls in candidates:
             if cls.__name__ == class_name:
                 return cls
+        hint = (f" (found: {', '.join(c.__name__ for c in candidates)})"
+                if candidates else f" - a {kind} needs the methods "
+                f"{', '.join(_REQUIRED[kind])}")
         raise CustomModelError(
-            f"{base} has no {kind} class called '{class_name}'"
-            + (f" (found: {', '.join(c.__name__ for c in candidates)})"
-               if candidates else f" - a {kind} needs the methods "
-               f"{', '.join(_REQUIRED[kind])}"))
+            f"{base} has no {kind} class called '{class_name}'{hint}")
     if not candidates:
+        entry = " and run or run_track" if kind == CLASSIFIER else ""
+        if kind == TRACKER:
+            entry = " and update (frame by frame) or run (whole flight)"
         raise CustomModelError(
             f"{base} contains no {kind} class. A {kind} needs the methods "
-            f"{', '.join(_REQUIRED[kind])}"
-            + (" and run or run_track" if kind == CLASSIFIER else "")
-            + (" and update (frame by frame) or run (whole flight)"
-               if kind == TRACKER else "") + ".")
+            f"{', '.join(_REQUIRED[kind])}{entry}.")
     if len(candidates) > 1:
         raise CustomModelError(
             f"{base} contains several {kind} classes "
@@ -591,6 +674,21 @@ class Implementation:
             self.online = callable(getattr(self.instance, "update", None))
             self.wants_images = self.online and bool(_info_value(
                 self.instance, info, "images", False))
+        #: embedder: the width of its vectors (0 = not said) and how many
+        #: crops it takes at once (0 = as the plugin is set)
+        self.dim = 0
+        self.batch_size = 0
+        if kind == EMBEDDER:
+            self._read_embedder_info()
+        #: importer: the pixel space of its boxes
+        self.import_space = IMPORT_FRAMES
+        if kind == IMPORTER:
+            self.import_space = str(_info_value(
+                self.instance, info, "space", IMPORT_FRAMES)).lower()
+            if self.import_space not in (IMPORT_FRAMES, IMPORT_RAW):
+                raise CustomModelError(
+                    f"{self.label}: space must be 'frames' or 'raw', not "
+                    f"'{self.import_space}'")
         if kind == CLASSIFIER:
             self._read_classifier_info()
         elif kind == TRACKER:
@@ -600,6 +698,19 @@ class Implementation:
                 raise CustomModelError(
                     f"{self.label}: space must be 'geo' or 'pixel', not "
                     f"'{self.space}'")
+
+    def _read_embedder_info(self):
+        for key in ("dim", "batch_size"):
+            value = _info_value(self.instance, self.info, key, 0)
+            try:
+                value = int(value or 0)
+            except (TypeError, ValueError) as exc:
+                raise CustomModelError(
+                    f"{self.label}: {key} must be a whole number") from exc
+            if value < 0:
+                raise CustomModelError(
+                    f"{self.label}: {key} must not be negative")
+            setattr(self, key, value)
 
     def _read_classifier_info(self):
         raw_input = _info_value(self.instance, self.info, "input")
@@ -661,8 +772,8 @@ class Implementation:
         if callable(getattr(self.instance, "teardown", None)):
             try:
                 self.instance.teardown()
-            except Exception:  # noqa: BLE001  # nosec B110 - best effort
-                pass
+            except Exception:  # best effort
+                quiet.problem("The custom model's teardown() failed")
 
     def class_name_of(self, index: int) -> str:
         if 0 <= index < len(self.class_names):
@@ -730,6 +841,79 @@ class Implementation:
         return normalise_track_call(
             self.call("run_track", batch, items), len(self.class_names),
             self.label)
+
+    # -- exporter -----------------------------------------------------------
+
+    def export(self, data: dict, output: str):
+        """Let the user's class write *data* into the folder *output*."""
+        return self.call("run", data, output)
+
+    # -- importer -----------------------------------------------------------
+
+    def import_rows(self, source: str, frames: List[Frame]) -> dict:
+        """What the other tool made, checked: ``{"rows", "raw_size",
+        "left_out"}`` (:func:`normalise_imported`)."""
+        return normalise_imported(
+            self.call("run", source, frames), len(frames), self.class_names,
+            self.label)
+
+    # -- embedder -----------------------------------------------------------
+
+    def embed(self, crops, items: Optional[List[dict]] = None):
+        """One float32 vector per crop, checked."""
+        items = items if items is not None else [{} for _ in crops]
+        vectors = normalise_embeddings(
+            self.call("run", list(crops), items), len(crops), self.dim,
+            self.label)
+        if not self.dim and len(vectors):
+            self.dim = int(vectors.shape[1])
+        return vectors
+
+
+class Embedder:
+    """A custom embedder in the shape of ``classification.Backbone``, so
+    the embedding step treats DINOv3 and a custom model alike."""
+
+    def __init__(self, implementation: Implementation, crop_size: int = 0):
+        self.implementation = implementation
+        #: what the embedding run is recorded under: the file, the class
+        #: and the file's hash - another file is another run
+        self.model_id = implementation.label
+        self.crop_size = int(crop_size or DEFAULT_CROP_SIZE)
+
+    @property
+    def batch_size(self) -> int:
+        return self.implementation.batch_size
+
+    def load(self) -> None:
+        """Find out how wide the vectors are, where ``setup`` did not say:
+        one black crop through the model. Idempotent."""
+        if self.implementation.dim:
+            return
+        import numpy as np
+
+        size = self.crop_size
+        self.implementation.embed([np.zeros((size, size, 3), np.uint8)])
+        if not self.implementation.dim:
+            raise CustomModelError(
+                f"{self.implementation.label}: run() returned no vector "
+                "for a crop, so the width of its vectors is unknown")
+
+    @property
+    def dim(self) -> int:
+        return int(self.implementation.dim)
+
+    def embed(self, crops, items: Optional[List[dict]] = None):
+        return self.implementation.embed(crops, items)
+
+    def close(self) -> None:
+        self.implementation.close()
+
+
+def is_custom_backbone(name) -> bool:
+    """True when an embedding run was made by a custom embedder
+    (:func:`label`) rather than by a Hugging Face model."""
+    return str(name or "").startswith("custom:")
 
 
 class ClassifierHead:
@@ -852,6 +1036,171 @@ def normalise_detections(result, width: int, height: int,
                     "confidence": confidence, "class_index": index,
                     "class_name": name})
     return out
+
+
+_IMPORT_KEYS = ("frame", "x1", "y1", "x2", "y2", "confidence", "class",
+                "track_id")
+
+
+def _imported_row(entry, number: int, class_names: Sequence[str],
+                  who: str) -> dict:
+    """One row of an importer's answer as a dict with every key."""
+    if isinstance(entry, dict):
+        row = dict(entry)
+        if "box" in row and "x1" not in row:
+            try:
+                row["x1"], row["y1"], row["x2"], row["y2"] = row["box"]
+            except (TypeError, ValueError) as exc:
+                raise CustomModelError(
+                    f"{who}: row {number}: 'box' must be (x1, y1, x2, "
+                    "y2)") from exc
+        if "class" not in row and "class_name" in row:
+            row["class"] = row["class_name"]
+    elif isinstance(entry, (tuple, list)) and 5 <= len(entry) <= 8:
+        row = dict(zip(_IMPORT_KEYS, entry))
+    else:
+        raise CustomModelError(
+            f"{who}: row {number} must be a dict or a tuple (frame, x1, "
+            "y1, x2, y2[, confidence[, class[, track_id]]]), not "
+            f"{type(entry).__name__}")
+    missing = [key for key in _IMPORT_KEYS[:5] if row.get(key) is None]
+    if missing:
+        raise CustomModelError(
+            f"{who}: row {number} has no {', '.join(missing)}")
+    try:
+        frame = int(row["frame"])
+        box = [float(row[key]) for key in ("x1", "y1", "x2", "y2")]
+        confidence = (1.0 if row.get("confidence") is None
+                      else float(row["confidence"]))
+    except (TypeError, ValueError) as exc:
+        raise CustomModelError(
+            f"{who}: row {number} has a value that is not a number "
+            f"({exc})") from exc
+    if not all(_finite(value) for value in box + [confidence]):
+        raise CustomModelError(
+            f"{who}: row {number} has a coordinate or confidence that is "
+            "not finite")
+    if frame < 0:
+        raise CustomModelError(
+            f"{who}: row {number} is on frame {frame}; frames count from 0")
+    name = row.get("class")
+    if name is None or name == "":
+        name = IMPORT_CLASS
+    elif isinstance(name, (int,)) and not isinstance(name, bool) \
+            and class_names:
+        if not 0 <= name < len(class_names):
+            raise CustomModelError(
+                f"{who}: row {number} has class index {name}, and the "
+                f"importer names {len(class_names)} class(es)")
+        name = class_names[name]
+    track = row.get("track_id")
+    if track is not None:
+        try:
+            track = int(track)
+        except (TypeError, ValueError) as exc:
+            raise CustomModelError(
+                f"{who}: row {number} has a track_id that is no whole "
+                "number") from exc
+        if track < 0:
+            track = None
+    return {"frame": frame,
+            "x1": min(box[0], box[2]), "y1": min(box[1], box[3]),
+            "x2": max(box[0], box[2]), "y2": max(box[1], box[3]),
+            "confidence": min(1.0, max(0.0, confidence)),
+            "class": str(name), "track_id": track}
+
+
+def normalise_imported(result, n_frames: int = 0,
+                       class_names: Sequence[str] = (),
+                       who: str = "The importer") -> dict:
+    """What an importer's ``run`` returned, checked.
+
+    :param n_frames: how many frames were extracted; a box on a later
+        frame has no picture and no pose and is left out (0 = not known)
+    :return: ``{"rows": [{frame, x1, y1, x2, y2, confidence, class,
+        track_id}], "raw_size": (width, height) | None, "left_out": boxes
+        on frames that were not extracted, "empty": boxes without area}``
+        - the rows ordered by frame
+    """
+    raw_size = None
+    if isinstance(result, dict):
+        if result.get("raw_size") is not None:
+            try:
+                raw_size = (int(result["raw_size"][0]),
+                            int(result["raw_size"][1]))
+            except (TypeError, ValueError, IndexError) as exc:
+                raise CustomModelError(
+                    f"{who}: raw_size must be (width, height)") from exc
+            if min(raw_size) <= 0:
+                raise CustomModelError(
+                    f"{who}: raw_size must be (width, height) in pixels")
+        if "detections" not in result:
+            raise CustomModelError(
+                f"{who}: run() returned a dict without 'detections'")
+        result = result["detections"]
+    if result is None:
+        result = []
+    try:
+        entries = list(result)
+    except TypeError as exc:
+        raise CustomModelError(
+            f"{who}: run() must return a list of rows, not "
+            f"{type(result).__name__}") from exc
+
+    rows, left_out, empty = [], 0, 0
+    for number, entry in enumerate(entries):
+        row = _imported_row(entry, number, class_names, who)
+        if n_frames and row["frame"] >= n_frames:
+            left_out += 1
+            continue
+        if row["x2"] <= row["x1"] or row["y2"] <= row["y1"]:
+            empty += 1
+            continue
+        rows.append(row)
+    rows.sort(key=lambda row: row["frame"])
+    return {"rows": rows, "raw_size": raw_size, "left_out": left_out,
+            "empty": empty}
+
+
+def normalise_embeddings(result, rows: int, dim: int = 0,
+                         who: str = "The embedder"):
+    """What an embedder's ``run`` returned as an ``(rows, D)`` float32
+    array: one finite vector per crop, all of one width - *dim* where that
+    is known already."""
+    import numpy as np
+
+    if hasattr(result, "detach"):               # a torch tensor
+        result = result.detach().cpu().numpy()
+    try:
+        array = np.asarray(result, dtype=np.float32)
+    except (TypeError, ValueError) as exc:
+        raise CustomModelError(
+            f"{who}: run() must return one vector per crop, all of the "
+            f"same width ({exc})") from exc
+    if rows == 0 and array.size == 0:
+        return np.zeros((0, int(dim or 0)), dtype=np.float32)
+    if array.ndim == 1 and rows == 1:
+        array = array[None, :]
+    if array.ndim != 2:
+        raise CustomModelError(
+            f"{who}: run() must return an (N, D) array - one vector per "
+            f"crop - not one of shape {tuple(array.shape)}")
+    if array.shape[0] != rows:
+        raise CustomModelError(
+            f"{who}: run() returned {array.shape[0]} vector(s) for "
+            f"{rows} crop(s)")
+    if array.shape[1] < 1:
+        raise CustomModelError(f"{who}: run() returned empty vectors")
+    if dim and array.shape[1] != int(dim):
+        raise CustomModelError(
+            f"{who}: run() returned {array.shape[1]}-d vectors, not the "
+            f"{int(dim)}-d it returned (or declared) before")
+    if not np.isfinite(array).all():
+        bad = int((~np.isfinite(array).all(axis=1)).sum())
+        raise CustomModelError(
+            f"{who}: {bad} of {rows} vector(s) contain NaN or infinite "
+            "values")
+    return array
 
 
 def normalise_calls(result, rows: int, classes: int,

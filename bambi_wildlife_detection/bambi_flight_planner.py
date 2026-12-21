@@ -10,6 +10,7 @@ persistent QGIS layers.
 import os
 import sys
 import tempfile
+from .core import quiet
 
 
 def _fix_package_priority():
@@ -60,6 +61,7 @@ from qgis.core import (  # noqa: E402
 )
 
 
+from .gui_utils import ClosesOnce  # noqa: E402
 from .core.flight_plan_io import (  # noqa: E402,F401 - re-exported API
     _DEFAULTS,
     _FlightPlanWorker,
@@ -102,7 +104,7 @@ _ROUTE_COLORS = [
 ]
 
 
-class FlightPlannerDialog(QDialog):
+class FlightPlannerDialog(ClosesOnce, QDialog):
     """Dialog for configuring and running the random flight strategy planner."""
 
     def __init__(self, iface, parent=None):
@@ -781,13 +783,15 @@ class FlightPlannerDialog(QDialog):
     # Cleanup
     # ------------------------------------------------------------------
 
-    def closeEvent(self, event):
+    def _when_closed(self):
         self._save_settings()
+        # Planning cannot be interrupted: its thread ends by itself.
+        from .gui_utils import let_thread_finish
+        let_thread_finish(self._thread, self._worker)
         for tmp in self._temp_files:
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.detail(f"The temporary file {tmp} could not be removed")
         self._temp_files.clear()
-        super().closeEvent(event)

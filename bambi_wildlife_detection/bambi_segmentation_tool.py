@@ -47,7 +47,9 @@ from qgis.PyQt.QtWidgets import (
 
 from .core import ortho_segmentation as ortho
 from .core import segmentation as seg
-from .gui_utils import fit_to_screen, read_hf_token, write_hf_token
+from .gui_utils import (
+    ClosesOnce, fit_to_screen, read_hf_token, write_hf_token)
+from .core import quiet
 
 _SETTINGS_PREFIX = "bambi/segmentation_tool/"
 _SIDE_PANEL_WIDTH = 360
@@ -252,7 +254,9 @@ class _SegmentationWorker(QThread):
             self.cancelled.emit()
             return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.failed.emit(str(exc))
+            from .core.redaction import redact
+            self.failed.emit(redact(
+                exc, [self.request.api_key, self.request.hf_token]))
             return
         self.finished_ok.emit(results)
 
@@ -305,7 +309,8 @@ class _GeoRefWorker(QThread):
                 self.config, progress_fn=self.progress.emit,
                 log_fn=self.log.emit, cancel_check=lambda: self._cancel)
         except Exception as exc:  # noqa: BLE001 - surfaced to the user
-            self.failed.emit(str(exc))
+            from .core.redaction import redact, secrets_of
+            self.failed.emit(redact(exc, secrets_of(self.config)))
             return
         self.finished_ok.emit()
 
@@ -314,7 +319,7 @@ class _GeoRefWorker(QThread):
 # Dialog
 # ---------------------------------------------------------------------------
 
-class SegmentationToolDialog(QDialog):
+class SegmentationToolDialog(ClosesOnce, QDialog):
     """Non-modal window: frames, prompts, backend, results, follow-ups."""
 
     def __init__(self, iface, dock_widget=None, parent=None):
@@ -485,8 +490,9 @@ class SegmentationToolDialog(QDialog):
         self.model_edit.setPlaceholderText(seg.sam3_local.DEFAULT_SAM3_REPO)
         self.model_edit.setToolTip(
             "Hugging Face repository of the SAM3 checkpoint. Leave empty for "
-            f"{seg.sam3_local.DEFAULT_SAM3_REPO}; pin a revision with "
-            "'repo@commit'.")
+            f"{seg.sam3_local.DEFAULT_SAM3_REPO}, at the commit this plugin "
+            "release was tested with. Pin a repository of your own with "
+            "'repo@commit'; 'repo@main' follows the latest state.")
         self.model_row_label = QLabel("Model:")
         form.addRow(self.model_row_label, self.model_edit)
 
@@ -905,12 +911,12 @@ class SegmentationToolDialog(QDialog):
             try:
                 dock.set_hf_token(token)
                 return
-            except Exception:  # nosec B110 - fall through to the settings
-                pass
+            except Exception:  # fall through to the settings
+                quiet.detail("The main panel did not take the Hugging Face token; it goes to the QGIS settings")
         try:
             write_hf_token(token)
-        except Exception:  # nosec B110 - no QGIS settings (tests)
-            pass
+        except Exception:  # no QGIS settings (tests)
+            quiet.detail("The Hugging Face token could not be stored in the QGIS settings")
 
     def _hf_token(self) -> str:
         """The token a run should use: the field, else environment / CLI."""
@@ -1763,7 +1769,7 @@ class SegmentationToolDialog(QDialog):
             QMessageBox.warning(self, "Add to QGIS",
                                 "Set the target CRS in the plugin panel first.")
             return
-        from qgis.PyQt.QtCore import QVariant
+        from .qgis_compat import FieldType
         from qgis.core import (QgsCoordinateReferenceSystem, QgsFeature,
                                QgsField, QgsFillSymbol, QgsGeometry,
                                QgsLayerTreeGroup, QgsPointXY, QgsProject,
@@ -1829,12 +1835,12 @@ class SegmentationToolDialog(QDialog):
                                            name, "memory")
                     provider = layer.dataProvider()
                     provider.addAttributes([
-                        QgsField("prompt", QVariant.String),
-                        QgsField("prompt_type", QVariant.String),
-                        QgsField("object_id", QVariant.Int),
-                        QgsField("frame", QVariant.Int),
-                        QgsField("confidence", QVariant.Double),
-                        QgsField("polygon_idx", QVariant.Int),
+                        QgsField("prompt", FieldType.String),
+                        QgsField("prompt_type", FieldType.String),
+                        QgsField("object_id", FieldType.Int),
+                        QgsField("frame", FieldType.Int),
+                        QgsField("confidence", FieldType.Double),
+                        QgsField("polygon_idx", FieldType.Int),
                     ])
                     layer.updateFields()
                     features = []
@@ -1889,28 +1895,31 @@ class SegmentationToolDialog(QDialog):
         if self._dock_widget is not None and hasattr(self._dock_widget, "log"):
             try:
                 self._dock_widget.log(f"[Segmentation] {message}")
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.detail("The main panel's log could not be written to")
 
     def showEvent(self, event):
         self._sync_token_from_dock()
         super().showEvent(event)
 
-    def closeEvent(self, event):
-        if self._preview_worker is not None:
-            self._preview_worker.wait(5000)
+    def _before_closing(self) -> bool:
+        if self._worker is None and self._georef_worker is None:
+            return True
+        reply = QMessageBox.question(
+            self, "Segmentation running",
+            "A run is still in progress. Cancel it and close?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _when_closed(self):
+        from .gui_utils import let_thread_finish
+
+        # A worker still busy after the wait ends by itself: destroying its
+        # thread with the window would take QGIS down.
+        let_thread_finish(self._preview_worker, wait_ms=5000)
         if self._worker is not None or self._georef_worker is not None:
-            reply = QMessageBox.question(
-                self, "Segmentation running",
-                "A run is still in progress. Cancel it and close?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if reply != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
             self._cancel()
             for worker in (self._worker, self._georef_worker):
-                if worker is not None:
-                    worker.wait(5000)
+                let_thread_finish(worker, wait_ms=5000)
         self._save_settings()
-        super().closeEvent(event)

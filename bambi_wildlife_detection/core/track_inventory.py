@@ -27,8 +27,15 @@ COLUMNS = [
     "approved",
     "track_id", "camera",
     "species", "species_vote_fraction", "species_votes", "species_model",
+    # what the detector's own classes say, whoever named the animal since
+    "detector_species",
     "sex", "sex_vote_fraction", "sex_model",
     "age", "age_source",
+    # the fields a person set on the track (core.track_review)
+    "by_hand",
+    # the animals it was with (core.groups): the group is named after its
+    # member with the lowest track id
+    "group", "group_size",
     "n_boxes", "n_occluded", "n_clear", "n_occlusion_unknown",
     "n_interpolated", "n_georeferenced",
     "mean_confidence", "min_confidence", "max_confidence",
@@ -111,11 +118,34 @@ def _seconds(value) -> Optional[float]:
         return None
 
 
+def _perpendicular_entries(document) -> List[dict]:
+    """The per-track entries of a ``perpendicular_tracks_{m}.json``.
+
+    The step writes ``{"crs": ..., "total_tracks": n, "tracks": [...]}``.
+    That used to be read as a dictionary of entries - its values being a
+    string, a number and one list - so no entry was ever found and the
+    inventory's distance column stayed empty. A bare list and the per-track
+    dictionary (``perpendicular_tracks_by_track_{m}.json``) are read too.
+    """
+    if isinstance(document, dict):
+        if isinstance(document.get("tracks"), list):
+            document = document["tracks"]
+        else:
+            document = [dict(value, track_id=key)
+                        for key, value in document.items()
+                        if isinstance(value, dict)]
+    if not isinstance(document, list):
+        return []
+    return [entry for entry in document if isinstance(entry, dict)]
+
+
 def _perpendicular_distances(target_folder: str,
-                             modality: str) -> Dict[int, float]:
-    """``track_id -> metres`` from the flight-route step, whichever camera's
-    route it was computed against."""
-    result: Dict[int, float] = {}
+                             modality: str) -> Dict[int, dict]:
+    """``track_id -> {"distance_m", "detection_id"}`` from the flight-route
+    step, whichever camera's route it was computed against.
+    ``detection_id`` is the box the distance was measured from, where the
+    file records it."""
+    result: Dict[int, dict] = {}
     for route in ("t", "w"):
         path = os.path.join(target_folder, f"flight_route_{route}",
                             f"perpendicular_tracks_{modality}.json")
@@ -123,22 +153,43 @@ def _perpendicular_distances(target_folder: str,
             continue
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                entries = json.load(fh)
+                entries = _perpendicular_entries(json.load(fh))
         except (OSError, ValueError):
             continue
-        if isinstance(entries, dict):
-            entries = list(entries.values())
-        for entry in entries or []:
-            if not isinstance(entry, dict) or entry.get("track_id") is None:
+        for entry in entries:
+            try:
+                track_id = int(entry["track_id"])
+            except (KeyError, TypeError, ValueError):
                 continue
             for key in ("distance_m", "perpendicular_distance", "distance"):
                 if entry.get(key) is not None:
-                    result.setdefault(int(entry["track_id"]),
-                                      float(entry[key]))
+                    result.setdefault(track_id, {
+                        "distance_m": float(entry[key]),
+                        "detection_id": entry.get("detection_id")})
                     break
         if result:
             break
     return result
+
+
+def _distance_of(track_id: int, members: List[dict],
+                 distances: Dict[int, dict]) -> Optional[float]:
+    """The distance to the flight line recorded for *track_id* - when it was
+    measured from one of the track's own boxes.
+
+    The distances are a file of their own, and a later tracking run numbers
+    its tracks anew: the entry for "track 12" may be about another animal.
+    The file says which box each distance was measured from, and a box that
+    is not this track's means the entry is not this track's either.
+    """
+    entry = distances.get(track_id)
+    if entry is None:
+        return None
+    measured_from = entry.get("detection_id")
+    if measured_from is not None and int(measured_from) not in {
+            int(member["detection_id"]) for member in members}:
+        return None
+    return entry["distance_m"]
 
 
 def build_inventory(target_folder: str, modality: str,
@@ -159,7 +210,7 @@ def build_inventory(target_folder: str, modality: str,
     wanted_species = None if species_ids is None else {int(s) for s in species_ids}
     wanted_tracks = None if track_ids is None else {int(t) for t in track_ids}
     from . import (classification_store, label_store, match_store,
-                   track_store)
+                   track_review, track_store)
     from .exporters import common
 
     if modality not in store.MODALITIES:
@@ -180,6 +231,9 @@ def build_inventory(target_folder: str, modality: str,
         by_track.setdefault(int(row["track_id"]), []).append(row)
 
     labels = track_store.track_labels(target_folder, modality)
+    # What species each animal is - one answer for the inventory and every
+    # survey tool (track_store.animal_species).
+    animal_species = track_store.animal_species(target_folder, modality)
     times = _frame_times(target_folder, modality)
     votes = {task: {int(p["track_id"]): p for p in
                     classification_store.track_predictions(
@@ -189,6 +243,14 @@ def build_inventory(target_folder: str, modality: str,
         partners = match_store.partner_tracks(target_folder, modality)
     except Exception:  # nosec B110 - no match store is no partner
         partners = {}
+    detected_as = _detector_classes(target_folder)
+    # The whole flight is divided, whichever tracks are listed: a group is
+    # the same thing in every tool.
+    from . import analytics_source, groups
+    try:
+        together = groups.for_flight(target_folder, modality)
+    except analytics_source.AnalyticsError:
+        together = None
     # Annotations reach a row two ways: a label track imported from a
     # pipeline track (origin) that was not materialised, or one that was -
     # then the materialised track is the animal of record and the original
@@ -215,8 +277,13 @@ def build_inventory(target_folder: str, modality: str,
         attributes = common.resolve_attributes(
             json.dumps(known.get("attributes") or {}), enum_labels)
 
-        # Species: the track's own, then what the classifier voted.
-        species_id = known.get("species_id")
+        # Species: the track's own where the animal was identified, else
+        # what most of its boxes were called. It used to be the track's
+        # alone - "animal" for every track no classifier had named, whatever
+        # the detector's class mapping made of its boxes.
+        species_id = animal_species.get(track_id)
+        if species_id is None:
+            species_id = known.get("species_id")
         if species_id is None:
             species_id = members[0].get("species_id")
         if wanted_species is not None and species_id not in wanted_species:
@@ -270,7 +337,19 @@ def build_inventory(target_folder: str, modality: str,
             return "; ".join(found)
 
         extra = {k: v for k, v in attributes.items()
-                 if k not in ("sex", "age", "approved")}
+                 if k not in ("sex", "age", "approved", track_review.BY_HAND)}
+        # A field a person set is theirs: the vote a classifier made for it
+        # is not what the row shows, so it is not shown beside it.
+        hand = track_review.by_hand(known.get("attributes"))
+        if track_review.SPECIES in hand:
+            species_vote = None
+        if track_review.SEX in hand:
+            sex_vote = None
+        if track_review.AGE in hand:
+            age_vote = None
+        detector_species = track_store.majority_species(
+            (detected_as.get(str(r.get("source_class"))), r.get("confidence"))
+            for r in members if r.get("label_track_id") is None)
 
         inventory.append({
             "approved": bool(attributes.get("approved", False)),
@@ -280,13 +359,25 @@ def build_inventory(target_folder: str, modality: str,
             "species_vote_fraction": (species_vote or {}).get("fraction"),
             "species_votes": (f"{species_vote['votes']}/{species_vote['n']}"
                               if species_vote else ""),
-            "species_model": (species_vote or {}).get("model", ""),
+            "species_model": (BY_HAND_TEXT if track_review.SPECIES in hand
+                              else (species_vote or {}).get("model", "")),
+            "detector_species": (
+                "" if detector_species == store.FALLBACK_SPECIES_ID
+                else species_names.get(detector_species, "")),
             "sex": attributes.get("sex", ""),
             "sex_vote_fraction": (sex_vote or {}).get("fraction"),
-            "sex_model": (sex_vote or {}).get("model", ""),
+            "sex_model": (BY_HAND_TEXT if track_review.SEX in hand
+                          else (sex_vote or {}).get("model", "")),
             "age": attributes.get("age", ""),
-            "age_source": ((age_vote or {}).get("evidence") or {}).get(
-                "source", (age_vote or {}).get("model", "")),
+            "age_source": (
+                BY_HAND_TEXT if track_review.AGE in hand
+                else ((age_vote or {}).get("evidence") or {}).get(
+                    "source", (age_vote or {}).get("model", ""))),
+            "by_hand": "; ".join(hand),
+            "group": None if together is None else together.of(track_id),
+            "group_size": None if together is None or together.of(
+                track_id) is None else together.size_of(
+                together.of(track_id)),
             "n_boxes": len(members),
             "n_occluded": n_occluded,
             "n_clear": n_clear,
@@ -328,10 +419,32 @@ def build_inventory(target_folder: str, modality: str,
             "label_species": "; ".join(manual_species),
             "label_sex": _manual("sex"),
             "label_age": _manual("age"),
-            "perpendicular_distance_m": perpendicular.get(track_id),
+            "perpendicular_distance_m": _distance_of(
+                track_id, members, perpendicular),
             "attributes": json.dumps(extra, sort_keys=True) if extra else "",
         })
     return inventory
+
+
+#: What the model columns say for a field a person set.
+BY_HAND_TEXT = "by hand"
+
+
+def _detector_classes(target_folder: str) -> Dict[str, int]:
+    """``class the detector reports -> species id``, from the class mapping
+    of the project. Classes nobody mapped are not in it."""
+    path = store.project_path(target_folder)
+    if not os.path.isfile(path):
+        return {}
+    conn = store.open_store(path, store.PROJECT)
+    try:
+        return {str(row["source_class"]): int(row["species_id"])
+                for row in conn.execute(
+                    "SELECT m.source_class, m.species_id FROM class_mapping m "
+                    "JOIN detection_sources s ON s.source_id = m.source_id "
+                    "WHERE s.kind <> 'manual' ORDER BY m.source_id DESC")}
+    finally:
+        conn.close()
 
 
 def _fmt(value, digits: int = 2) -> str:
@@ -383,6 +496,14 @@ def describe_track(row: dict) -> List[Tuple[str, str]]:
         if row.get("age_source"):
             text += f" ({row['age_source']})"
         facts.append(("Age", text))
+    if row.get("group_size"):
+        others = int(row["group_size"]) - 1
+        if others:
+            facts.append(("Group", f"with {others} other"
+                          f"{'s' if others != 1 else ''} "
+                          f"(group {row.get('group')})"))
+        else:
+            facts.append(("Group", "alone"))
 
     if row.get("n_boxes") is not None:
         parts = [f"{row['n_boxes']} box(es)"]
@@ -469,6 +590,14 @@ def summarise(inventory: List[dict]) -> List[str]:
     lines.append(f"{sexed} sexed, {aged} aged, {matched} matched with the "
                  f"other camera, {placed} with a ground position")
     lines.append(f"{approved} of {len(inventory)} approved")
+    # one group per flight and group id; the size is the whole group's
+    sizes = {(row.get("flight"), row["group"]): row.get("group_size") or 0
+             for row in inventory if row.get("group") is not None}
+    larger = [size for size in sizes.values() if size > 1]
+    if larger:
+        lines.append(f"{len(larger)} group(s) of two or more animals "
+                     f"(largest {max(larger)}), "
+                     f"{len(sizes) - len(larger)} animal(s) alone")
     return lines
 
 

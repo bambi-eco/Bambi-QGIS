@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Readers for pipeline output files used by the QGIS layer builders.
 
-Moved from ``bambi_dock_widget.py`` (whose methods delegate here). Further
+Moved from the dock widget (whose methods delegate here). Further
 format-specific readers live in :mod:`core.inspection`,
 :mod:`core.video_export` and :mod:`core.labelling`; they return different
 shapes for their specific consumers and are deliberately not unified.
@@ -85,7 +85,7 @@ def load_geo_tracks_by_id(csv_path: str, log_fn: LogFn = None) -> Dict[int, list
     ``<target>/bambi_{m}/tracks.gpkg`` beside it, and the file itself is never
     read. A project with no store returns nothing rather than being
     reconstructed from text, because a reconstruction is a guess about which
-    detection a track point came from and the store knows (§1.2a).
+    detection a track point came from and the store knows.
     """
     source = _store_source(csv_path, "tracks")
     if source is None:
@@ -100,6 +100,14 @@ def _no_store_message(path: str, kind: str) -> str:
     return (f"No {kind} store for {os.path.dirname(path)}. The 5.x text files "
             "are no longer read - use 'Migrate 5.x…' on the Input tab, or "
             "re-run the step.")
+
+
+def geo_tracks(target_folder: str, modality: str) -> Dict[int, list]:
+    """The geo-referenced points of every track the analyses read (the
+    active tracker run and the hand-labelled tracks), keyed by track id and
+    in frame order - straight from the store, wherever the legacy
+    ``tracks.csv`` is or is not."""
+    return _geo_tracks_from_store(target_folder, modality)
 
 
 def geo_track_points(target_folder: str, modality: str,
@@ -196,7 +204,7 @@ def _georef_from_store(target_folder: str, modality: str) -> Dict[int, list]:
 
     Unlike the text reader this does not have to skip rows with a negative
     corner: a detection that failed to project has no ``detections_geo`` row at
-    all, and is accounted for in ``georef_failures`` instead (§3.2).
+    all, and is accounted for in ``georef_failures`` instead.
     """
     from . import track_store
 

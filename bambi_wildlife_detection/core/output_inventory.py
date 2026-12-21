@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Detection of already-completed pipeline steps in a target folder.
 
-Moved from ``bambi_dock_widget._check_existing_outputs`` (which delegates
+Moved from the dock widget's ``_check_existing_outputs`` (which delegates
 here and maps the result onto its status labels). The camera selection of
 each step is passed in as a suffix dict so this stays widget-free.
 """
@@ -131,6 +131,45 @@ _FOLDER_STATUS_MAPPING = [
     ("segmentation", "sam3_georeference", "segmentation_georef.json", "sam3"),
     ("tracks_pixel", "trex_import", None, "tracking"),
 ]
+
+
+#: The camera selection (a key of the *cameras* argument) under which each
+#: step that can go out of date is recorded.
+_CAMERA_OF_STEP = {status_key: camera_key for _base, status_key, _file,
+                   camera_key in _FOLDER_STATUS_MAPPING}
+_CAMERA_OF_STEP.update({
+    "perpendicular": "detection",
+    "track_perpendicular": "tracking",
+    "track_inventory": "inventory",
+})
+
+
+def stale_steps(target_folder: str, cameras: Dict[str, str],
+                completed: Sequence[str]) -> List[str]:
+    """Those of the *completed* steps whose result is recorded as out of
+    date, for the camera selected for each.
+
+    The folder scan behind :func:`check_existing_outputs` can only say that
+    a result exists. Whether a step it was computed from has run again since
+    is in the stage states - which the panel used to read for classification
+    and track matching only, so everything else stayed "Completed" on top of
+    inputs that had changed.
+    """
+    from . import stages
+
+    if not target_folder or not os.path.isdir(target_folder):
+        return []
+    recorded = {m: stages.states(target_folder, m) for m in ("t", "w")}
+    stale = []
+    for status_key in completed:
+        camera_key = _CAMERA_OF_STEP.get(status_key)
+        if camera_key is None:
+            continue
+        modality = cameras.get(camera_key, "_t").lstrip("_")
+        row = recorded.get(modality, {}).get(status_key)
+        if row is not None and row.get("state") == stages.STALE:
+            stale.append(status_key)
+    return stale
 
 
 def _store_path(target_folder: str, status_key: str,

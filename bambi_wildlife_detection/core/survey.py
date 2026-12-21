@@ -8,7 +8,7 @@ coverage, distance sampling, population estimation - works on all of them:
 
 * **one output folder** for the survey (``<survey folder>/analytics_{m}``),
   which also holds the survey area (``survey_area/survey_area.gpkg``);
-* **species by name**, because species ids are assigned per flight (§3.1) -
+* **species by name**, because species ids are assigned per flight -
   roe deer may be 3 in one flight and 7 in the next. A name missing from a
   flight is not an error: that flight simply has none of it;
 * **one CRS**: pooled points, rasters and areas need the flights to share
@@ -26,9 +26,68 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 MODALITIES = ("t", "w")
 CAMERA_LABELS = {"t": "Thermal", "w": "RGB"}
 
+#: What the survey counts: each tracked animal once, or every box.
+TRACKS = "tracks"
+DETECTIONS = "detections"
+SOURCES = (TRACKS, DETECTIONS)
+SOURCE_LABELS = {TRACKS: "Animals (tracks)", DETECTIONS: "Boxes (detections)"}
+
+
+#: Name of the survey folder that is used when none was chosen.
+DEFAULT_FOLDER_NAME = "bambi_survey"
+
 
 class SurveyError(RuntimeError):
     """The survey cannot be analysed as configured."""
+
+
+# ---------------------------------------------------------------------------
+# The survey folder
+# ---------------------------------------------------------------------------
+
+def default_folder(project_home: str, flight_folders: Sequence[str]) -> str:
+    """Where a survey keeps its results when no folder was chosen:
+    ``bambi_survey`` next to the QGIS project - or, while the project has
+    not been saved anywhere, next to the first flight of the survey.
+    ``""`` when there is neither."""
+    if project_home:
+        return os.path.join(project_home, DEFAULT_FOLDER_NAME)
+    for folder in flight_folders:
+        if folder:
+            parent = os.path.dirname(os.path.normpath(folder))
+            return os.path.join(parent, DEFAULT_FOLDER_NAME)
+    return ""
+
+
+def holds_results(folder: str) -> bool:
+    """True when *folder* exists and something is in it - a survey has
+    written there (results, the survey area)."""
+    try:
+        return bool(folder) and os.path.isdir(folder) and \
+            bool(os.listdir(folder))
+    except OSError:
+        return False
+
+
+def folder_to_keep(in_use: str, default: str) -> str:
+    """The folder a survey stays in although its default has moved.
+
+    The default depends on where the QGIS project is saved and, before it
+    is, on which flight is ticked first - so saving the project for the
+    first time moved it. Everything written until then (results, the survey
+    area, the transects' distances) stayed where it was while the tools went
+    on in the new, empty folder: one survey in two places.
+
+    :param in_use: the default folder used so far
+    :param default: the default folder as it would be now
+    :return: *in_use* when it holds results and *default* is another
+        folder - the survey keeps it; ``""`` when nothing has to be kept
+    """
+    if not in_use or not holds_results(in_use):
+        return ""
+    same = default and os.path.normcase(os.path.abspath(default)) == \
+        os.path.normcase(os.path.abspath(in_use))
+    return "" if same else in_use
 
 
 @dataclass
@@ -59,6 +118,15 @@ class Survey:
     per_species: bool = False
     include_manual: bool = True
     area_enabled: bool = False
+    #: What every analytic of the survey counts - one choice for all of them
+    #: (see :func:`chosen_source`): ``"tracks"``, each tracked animal once,
+    #: or ``"detections"``, every box - what a still-photo survey without
+    #: tracking has.
+    source: str = TRACKS
+    #: Count only animals that both cameras saw: tracks of the survey's
+    #: camera that the cross-modal matching paired with a track of the
+    #: other one. The survey's camera still says where an animal is.
+    confirmed: bool = False
 
     # -- (de)serialisation ------------------------------------------------- #
 
@@ -93,6 +161,10 @@ class Survey:
     def validate(self) -> "Survey":
         if self.modality not in MODALITIES:
             raise SurveyError(f"Unknown camera {self.modality!r}.")
+        if self.source not in SOURCES:
+            raise SurveyError(
+                f"Unknown survey source {self.source!r}; expected "
+                f"{' or '.join(SOURCES)}.")
         if not self.flights:
             raise SurveyError(
                 "No flight is selected. Tick at least one processed flight "
@@ -113,7 +185,39 @@ class Survey:
                 raise SurveyError(f"Flight '{flight.name}' is listed twice.")
             seen.add(flight.key)
         _ = self.epsg  # raises on a mixed CRS
+        unmatched = self.unmatched_flights() if self.confirmed else []
+        if unmatched:
+            raise SurveyError(
+                "Only animals that both cameras saw are counted, and the "
+                "tracks of these flights have not been matched between "
+                f"the cameras: {', '.join(unmatched)}. Run 'Match Tracks' "
+                "for them, untick them, or count all tracks.")
         return self
+
+    def unmatched_flights(self) -> List[str]:
+        """The flights that have tracks of the survey's camera and no
+        cross-modal matching run: nobody can say which of their animals
+        the other camera saw. A flight without tracks has none to
+        confirm, and is not one of these."""
+        from . import match_store, store
+
+        tracked = [flight for flight in self.flights
+                   if os.path.isfile(store.stage_path(
+                       flight.target_folder, store.TRACKS, self.modality))]
+        return [flight.name for flight in tracked
+                if match_store.active_run(flight.target_folder) is None]
+
+    @property
+    def counted_label(self) -> str:
+        """``"Thermal"``, or ``"Thermal, confirmed by RGB"``."""
+        if not self.confirmed:
+            return self.camera_label
+        other = CAMERA_LABELS["w" if self.modality == "t" else "t"]
+        return f"{self.camera_label}, confirmed by {other}"
+
+    @property
+    def other_modality(self) -> str:
+        return "w" if self.modality == "t" else "t"
 
     @property
     def epsg(self) -> Optional[int]:
@@ -206,6 +310,24 @@ class Survey:
             else:
                 empty.append(name)
         return strata, empty
+
+
+def chosen_source(config: dict, key: str = "") -> str:
+    """What an analytic counts: ``"tracks"`` or ``"detections"``.
+
+    The survey's one setting (``config["survey"]["source"]``) - unless the
+    caller names a source for this run under *key* (``census_source``,
+    ``density_source``, ``ds_source``), as a script may. The tools used to
+    have a selector each, with different defaults: the census counted
+    animals, the heat map and distance sampling boxes, so the same survey
+    was three different things depending on the tool.
+    """
+    named = str((config or {}).get(key) or "").strip().lower() if key else ""
+    if named in SOURCES:
+        return named
+    survey = (config or {}).get("survey") or {}
+    source = str(survey.get("source") or "").strip().lower()
+    return source if source in SOURCES else TRACKS
 
 
 def route_suffix(target_folder: str, modality: str,

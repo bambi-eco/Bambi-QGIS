@@ -109,3 +109,84 @@ class OrbitCamera:
         inv = np.linalg.inv(self.view())
         d = inv[:3, :3] @ np.array([nx * t * aspect, ny * t, -1.0])
         return inv[:3, 3].copy(), d / np.linalg.norm(d)
+
+
+# ---------------------------------------------------------------------------
+# Which way the view looks
+# ---------------------------------------------------------------------------
+
+COMPASS_POINTS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+
+def view_bearing(view: np.ndarray) -> float:
+    """The direction a view looks in, as a bearing on the map: degrees
+    clockwise from north (+y), 0 to 360.
+
+    A view that looks down at a slant looks towards where its horizontal
+    part points; one that looks straight down has no such part, and "the
+    direction it looks in" is what is up on the screen. The two agree
+    wherever both exist, so they are added: the bearing is that of the
+    horizontal part of *forward + up*.
+
+    :param view: a 4x4 view matrix as :func:`core.flight_viewer.look_at`
+        makes it (rows: right, up, backward)
+    """
+    view = np.asarray(view, dtype=np.float64)
+    ahead = -view[2, :2] + view[1, :2]
+    if not np.all(np.isfinite(ahead)) or float(np.hypot(*ahead)) < 1e-9:
+        return 0.0
+    bearing = math.degrees(math.atan2(ahead[0], ahead[1])) % 360.0
+    # a hair west of north is north, not 360
+    return 0.0 if bearing > 360.0 - 1e-9 else bearing
+
+
+def compass_point(bearing: float) -> str:
+    """``"NE"`` for 47 degrees: the nearest of the eight points."""
+    return COMPASS_POINTS[int(((float(bearing) % 360.0) + 22.5) // 45.0) % 8]
+
+
+# ---------------------------------------------------------------------------
+# How large what is seen is
+# ---------------------------------------------------------------------------
+
+def metres_per_pixel(distance: float, fovy: float, height_px: float) -> float:
+    """How much of the scene one pixel of the screen covers, at *distance*
+    in front of a camera with a vertical field of view of *fovy* degrees
+    in a view *height_px* high - metres, as the terrain model's own
+    coordinates are. ``0.0`` where there is no saying."""
+    values = (float(distance), float(fovy), float(height_px))
+    if not all(math.isfinite(value) and value > 0.0 for value in values):
+        return 0.0
+    if values[1] >= 180.0:
+        return 0.0
+    return 2.0 * values[0] * math.tan(math.radians(values[1]) / 2.0) / values[2]
+
+
+def scale_length(per_pixel: float, widest_px: float) -> float:
+    """The length a scale bar stands for: the largest round one - 1, 2 or
+    5 times a power of ten - that is no wider than *widest_px* on the
+    screen. ``0.0`` where there is no scale."""
+    per_pixel, widest_px = float(per_pixel), float(widest_px)
+    if not (math.isfinite(per_pixel) and per_pixel > 0.0 and widest_px > 0.0):
+        return 0.0
+    most = per_pixel * widest_px
+    power = math.floor(math.log10(most))
+    for exponent in (power, power - 1):
+        for step in (5.0, 2.0, 1.0):
+            length = step * 10.0 ** exponent
+            if length <= most * (1.0 + 1e-9):
+                return length
+    return 0.0
+
+
+def scale_text(length: float) -> str:
+    """``"50 m"``, ``"2 km"``, ``"20 cm"``: a scale bar's length, said in
+    the unit that needs no decimals."""
+    length = float(length)
+    if length >= 1000.0:
+        return f"{length / 1000.0:g} km"
+    if length >= 1.0:
+        return f"{length:g} m"
+    if length >= 0.01:
+        return f"{length * 100.0:g} cm"
+    return f"{length * 1000.0:g} mm"

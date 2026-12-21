@@ -35,7 +35,7 @@ from qgis.core import (
 )
 
 
-from .gui_utils import fit_to_screen
+from .gui_utils import ClosesOnce, fit_to_screen
 from .core.tile_math import latlon_to_tile, tile_to_latlon
 # Track colours and all data loaders moved to core.video_export;
 # re-exported under their old names for compatibility.
@@ -45,6 +45,7 @@ from .core.video_export import (  # noqa: F401 - re-exported API
     track_color_bgr as _track_color_bgr,
 )
 from .core import video_export
+from .core import quiet
 
 # Fixed colour for the drone marker / look-point trail (BGR).
 _DRONE_COLOR = (0, 215, 255)
@@ -103,8 +104,8 @@ class _MapTileProvider:
                 if cache_path and img is not None:
                     cv2.imwrite(cache_path, img)
                 return img
-        except Exception:  # noqa: BLE001  # nosec B110
-            pass
+        except Exception:
+            quiet.detail(f"Map tile {zoom}/{x}/{y} could not be fetched")
         return None
 
     def render(self, extent, width, height, margin):
@@ -172,7 +173,7 @@ class _Cancelled(Exception):
     """Raised internally when the user cancels the render."""
 
 
-class VideoCreatorDialog(QDialog):
+class VideoCreatorDialog(ClosesOnce, QDialog):
     """Non-modal dialog that composes an MP4 from processed BAMBI results."""
 
     def __init__(self, iface, dock_widget=None, parent=None):
@@ -1206,7 +1207,6 @@ class VideoCreatorDialog(QDialog):
     # Cleanup
     # ------------------------------------------------------------------
 
-    def closeEvent(self, event):
+    def _when_closed(self):
         if self._rendering:
             self._cancel = True
-        super().closeEvent(event)

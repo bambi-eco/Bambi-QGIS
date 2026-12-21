@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Project Schema dialog - species, enums and custom fields.
 
-The single editor for the project vocabulary (EXCHANGE_FORMAT_PLAN.md §5.3),
+The single editor for the project vocabulary,
 reached from three places:
 
 * the Detection configuration tab, which hosts it;
@@ -12,8 +12,10 @@ All logic lives in :mod:`core.schema_editor`; this is a shell over it, so the
 rules - protected base classes, append-only ids, no deleting what is still
 referenced - are enforced whether or not the dialog is involved.
 
-Edits are committed when the dialog is accepted and rolled back when it is
-cancelled, so a half-finished taxonomy is never persisted.
+Edits are made on a private copy of the vocabulary and written into the
+project when the dialog is accepted, so a half-finished taxonomy is never
+persisted - and the project is not locked while the dialog is open, so a step
+that finishes meanwhile can record its results.
 """
 
 from qgis.PyQt.QtCore import Qt
@@ -21,10 +23,11 @@ from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget, QPushButton,
     QListWidget, QListWidgetItem, QLabel, QMessageBox, QInputDialog,
     QDialogButtonBox, QComboBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView,
+    QHeaderView, QAbstractItemView, QColorDialog,
 )
+from qgis.PyQt.QtGui import QColor, QIcon, QPixmap
 
-from .core import store
+from .core import groups, store
 from .core.schema_editor import SchemaEditor, SchemaError
 
 
@@ -59,12 +62,20 @@ class BambiSchemaDialog(QDialog):
     # -- lifecycle -------------------------------------------------------
 
     def accept(self):
-        self.editor.commit()
+        # The edits were made on a private copy; this writes them into the
+        # project. It can be refused - a step is writing just now, or the
+        # vocabulary was changed elsewhere - and then the dialog stays open
+        # with nothing lost.
+        try:
+            self.editor.commit()
+        except SchemaError as exc:
+            self._warn(exc)
+            return
         self.editor.close()
         super().accept()
 
     def reject(self):
-        # Nothing was committed, so closing the connection discards the edits.
+        # Nothing was written, so discarding the copy discards the edits.
         self.editor.close()
         super().reject()
 
@@ -78,7 +89,10 @@ class BambiSchemaDialog(QDialog):
         layout = QVBoxLayout(tab)
         layout.addWidget(QLabel(
             "Species available throughout the project. The three base classes "
-            "are part of every project and cannot be changed."))
+            "are part of every project and cannot be changed. The colour is "
+            "how a species is drawn on the map; the group distance is how "
+            "far apart two animals of a species may be and still count as "
+            "one group in the survey analytics."))
 
         self.species_list = QListWidget()
         self.species_list.itemSelectionChanged.connect(self._sync_species_buttons)
@@ -91,6 +105,27 @@ class BambiSchemaDialog(QDialog):
             "Scientific name and GBIF taxon key, used when publishing to "
             "GBIF or Camtrap DP. Optional otherwise.")
         self.species_delete_btn = QPushButton("Delete")
+        self.species_colour_btn = QPushButton("Colour…")
+        self.species_colour_btn.setToolTip(
+            "The colour detections and tracks of this species are drawn in "
+            "on the map. Any species, the base classes included.")
+        self.species_colour_reset_btn = QPushButton("Default Colour")
+        self.species_colour_reset_btn.setToolTip(
+            "Go back to the colour the plugin gives this species.")
+        self.species_colour_btn.clicked.connect(self._choose_species_colour)
+        self.species_colour_reset_btn.clicked.connect(
+            self._reset_species_colour)
+        self.species_group_btn = QPushButton("Group Distance…")
+        self.species_group_btn.setToolTip(
+            "Two animals of this species no further apart than this, seen "
+            "on the same pass of the drone, belong to one group - and so "
+            "does everything that is joined to them in the same way. The "
+            "census reports the groups, and distance sampling counts a "
+            "group as one observation.\n\n"
+            f"{groups.DEFAULT_DISTANCE_M:g} m unless set here; 0 for a "
+            "species that is never grouped.")
+        self.species_group_btn.clicked.connect(
+            self._choose_species_group_distance)
         self.species_add_btn.clicked.connect(self._add_species)
         self.species_rename_btn.clicked.connect(self._rename_species)
         self.species_taxonomy_btn.clicked.connect(self._edit_taxonomy)
@@ -102,11 +137,31 @@ class BambiSchemaDialog(QDialog):
         row.addWidget(self.species_taxonomy_btn)
         row.addWidget(self.species_delete_btn)
         row.addStretch()
+        row.addWidget(self.species_group_btn)
+        row.addWidget(self.species_colour_btn)
+        row.addWidget(self.species_colour_reset_btn)
         layout.addLayout(row)
         return tab
 
+    @staticmethod
+    def _group_note(metres: float) -> str:
+        """What the species list says about a group distance the project
+        set itself."""
+        if metres <= 0:
+            return "never grouped"
+        return f"groups within {metres:g} m"
+
+    @staticmethod
+    def _swatch(colour: str) -> QIcon:
+        pixmap = QPixmap(14, 14)
+        pixmap.fill(QColor(colour))
+        return QIcon(pixmap)
+
     def _reload_species(self) -> None:
+        selected = self._selected_species_id()
         self.species_list.clear()
+        colours = self.editor.species_colours()
+        distances = self.editor.species_group_distances()
         for species in self.editor.species():
             label = f"{species['species_id']:>3}  {species['name']}"
             if species["protected"]:
@@ -115,11 +170,17 @@ class BambiSchemaDialog(QDialog):
                 label += f"   - {species['scientific_name']}"
                 if species.get("gbif_taxon_key"):
                     label += f" [GBIF {species['gbif_taxon_key']}]"
-            item = QListWidgetItem(label)
+            if self.editor.has_own_group_distance(species["species_id"]):
+                label += "   · " + self._group_note(
+                    distances[species["species_id"]])
+            item = QListWidgetItem(
+                self._swatch(colours[species["species_id"]]), label)
             item.setData(Qt.ItemDataRole.UserRole, species["species_id"])
             if species["protected"]:
                 item.setForeground(Qt.GlobalColor.gray)
             self.species_list.addItem(item)
+            if species["species_id"] == selected:
+                self.species_list.setCurrentItem(item)
         self._sync_species_buttons()
 
     def _selected_species_id(self):
@@ -132,6 +193,61 @@ class BambiSchemaDialog(QDialog):
         self.species_rename_btn.setEnabled(editable)
         self.species_taxonomy_btn.setEnabled(editable)
         self.species_delete_btn.setEnabled(editable)
+        # A colour changes how a species looks, not what it means, so the
+        # base classes can have one too.
+        self.species_colour_btn.setEnabled(species_id is not None)
+        own = species_id is not None and self.editor.has_own_colour(species_id)
+        self.species_colour_reset_btn.setEnabled(own)
+        # ... and so does the group distance: undetermined animals stand
+        # together like any others.
+        self.species_group_btn.setEnabled(species_id is not None)
+
+    def _choose_species_group_distance(self) -> None:
+        species_id = self._selected_species_id()
+        if species_id is None:
+            return
+        name = next(row["name"] for row in self.editor.species()
+                    if row["species_id"] == species_id)
+        current = self.editor.species_group_distances()[species_id]
+        metres, ok = QInputDialog.getDouble(
+            self, "Group distance",
+            f"How far apart may two animals of '{name}' be and still belong "
+            "to one group?\n\nIn metres; 0 = never grouped. "
+            f"The plugin's own value is {groups.DEFAULT_DISTANCE_M:g} m.",
+            current, 0.0, groups.MAX_DISTANCE_M, 1)
+        if not ok:
+            return
+        try:
+            # the plugin's own value is not a choice of the project's
+            self.editor.set_species_group_distance(
+                species_id,
+                None if metres == groups.DEFAULT_DISTANCE_M else metres)
+        except SchemaError as exc:
+            self._warn(exc)
+            return
+        self._reload_species()
+
+    def _choose_species_colour(self) -> None:
+        species_id = self._selected_species_id()
+        if species_id is None:
+            return
+        current = QColor(self.editor.species_colours()[species_id])
+        chosen = QColorDialog.getColor(current, self, "Species colour")
+        if not chosen.isValid():
+            return
+        try:
+            self.editor.set_species_colour(species_id, chosen.name())
+        except SchemaError as exc:
+            self._warn(exc)
+            return
+        self._reload_species()
+
+    def _reset_species_colour(self) -> None:
+        species_id = self._selected_species_id()
+        if species_id is None:
+            return
+        self.editor.set_species_colour(species_id, None)
+        self._reload_species()
 
     def _add_species(self) -> None:
         name, ok = QInputDialog.getText(self, "Add species", "Name:")
@@ -492,22 +608,22 @@ class BambiSchemaDialog(QDialog):
         if rewritten:
             QMessageBox.information(
                 self, "Field renamed",
-                f"Renamed '{name}' to '{new_name}' and updated {rewritten} "
-                "stored value(s).")
+                f"Renamed '{name}' to '{new_name}'. Its {rewritten} stored "
+                "value(s) follow when you press OK.")
 
     def _delete_field(self) -> None:
         selected = self._selected_field()
         if selected is None:
             return
         name, scope, _ = selected
-        usage = self.editor.field_usage(name)
+        usage = self.editor.field_usage(name, scope)
         if usage:
             total = sum(usage.values())
             standard = QMessageBox.StandardButton
             answer = QMessageBox.question(
                 self, "Delete field",
                 f"'{name}' still holds {total} value(s). Deleting the field "
-                "discards them. Continue?",
+                "discards them when you press OK. Continue?",
                 standard.Ok | standard.Cancel, standard.Cancel)
             if answer != standard.Ok:
                 return

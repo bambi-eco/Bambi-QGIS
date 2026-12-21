@@ -20,6 +20,14 @@ from .core.heading import (
     resolve_heading_source)
 from .core.log_margin import resolve_margin_ms
 from .bambi_survey_analytics import SurveyAnalyticsMixin
+from .bambi_survey_grid import SurveyGridMixin
+from .bambi_survey_trend import SurveyTrendMixin
+from .bambi_survey_reaction import SurveyReactionMixin
+from .bambi_survey_export import SurveyExportMixin
+from .bambi_survey_position import SurveyPositionMixin
+from .bambi_survey_report import SurveyReportMixin
+from .bambi_environment import ENVIRONMENT_STEPS, EnvironmentMixin
+from .core import quiet
 
 # Progress callback receives a single int: percentage 0-100
 ProgressCallback = Callable[[int], None]
@@ -223,10 +231,38 @@ class ProcessingWorker(QObject):
                 )
             elif self.step == "trex_import":
                 self.processor.run_trex_import(self.config, self.progress.emit, self.log.emit, self.is_cancelled)
+            elif self.step == "custom_import":
+                self.processor.run_custom_import(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
             elif self.step == "density_heatmap":
                 self.processor.run_density_heatmap(
                     self.config, self.progress.emit, self.log.emit, self.is_cancelled
                 )
+            elif self.step == "grid_density":
+                self.processor.run_grid_density(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
+            elif self.step == "survey_trend":
+                self.processor.run_survey_trend(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
+            elif self.step == "drone_reaction":
+                self.processor.run_drone_reaction(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
+            elif self.step == "dataset_export":
+                self.processor.run_dataset_export(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
+            elif self.step == "position_uncertainty":
+                self.processor.run_position_uncertainty(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
+            elif self.step == "survey_report":
+                self.processor.run_survey_report(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
             elif self.step == "census_summary":
                 self.processor.run_census_summary(
                     self.config, self.progress.emit, self.log.emit,
@@ -250,6 +286,16 @@ class ProcessingWorker(QObject):
                 self.processor.run_population_estimation(
                     self.config, self.progress.emit, self.log.emit, self.is_cancelled
                 )
+            elif self.step in ENVIRONMENT_STEPS:
+                # One sub-step per environment source, so each can fail or
+                # be re-run without touching the others.
+                getattr(self.processor, f"run_{self.step}")(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
+            elif self.step == "habitat_summary":
+                self.processor.run_habitat_summary(
+                    self.config, self.progress.emit, self.log.emit,
+                    self.is_cancelled)
             else:
                 raise ValueError(f"Unknown step: {self.step}")
 
@@ -258,6 +304,7 @@ class ProcessingWorker(QObject):
                 self.log.emit(f"{self.step} was cancelled")
                 self.finished.emit(self.step, False)
             else:
+                _record_step_done(self.step, self.config, self.log.emit)
                 self.finished.emit(self.step, True)
 
         except CancelledException:
@@ -265,9 +312,42 @@ class ProcessingWorker(QObject):
             self.finished.emit(self.step, False)
         except Exception as e:
             import traceback
+            from .core.redaction import redact, secrets_of
             tb = traceback.format_exc()
-            self.error.emit(self.step, f"{str(e)}\n\n{tb}")
+            # An error text can quote a URL or a request, and with it an
+            # API key or a token; neither belongs in a log.
+            self.error.emit(self.step, redact(f"{str(e)}\n\n{tb}",
+                                              secrets_of(self.config)))
             self.finished.emit(self.step, False)
+
+
+#: Steps that do not record their completion themselves, with the setting
+#: that names their camera. A step that is never recorded can never be marked
+#: out of date: these stayed "Completed" whatever ran again before them.
+_STEPS_RECORDED_BY_WORKER = {
+    "flight_route": "flight_route_camera",
+    "alfs": "alfs_camera",
+    "export_geotiffs": "geotiff_camera",
+    "orthomosaic": "ortho_camera",
+    "sam3_segmentation": "sam3_camera",
+    "sam3_georeference": "sam3_camera",
+    "perpendicular": "detection_camera",
+    "track_perpendicular": "tracking_camera",
+}
+
+
+def _record_step_done(step: str, config: Dict[str, Any], log_fn=None) -> None:
+    """Record that *step* finished, where the worker sees it succeed - so
+    every way out of the step is covered. Never fails the step."""
+    camera_key = _STEPS_RECORDED_BY_WORKER.get(step)
+    if camera_key is None:
+        return
+    modality = "t" if config.get(camera_key, "T") == "T" else "w"
+    try:
+        _record_stage(config, step, modality, log_fn=log_fn)
+    except Exception as exc:  # noqa: BLE001 - bookkeeping only
+        if log_fn:
+            log_fn(f"Warning: could not record '{step}' as completed: {exc}")
 
 
 class _DiscardedWriter:
@@ -286,7 +366,7 @@ def _legacy_text_writer(config: Dict[str, Any], path: str, stack):
 
     Only files with a complete equivalent in the 6.0 store may be routed
     through this - switching the toggle off must never remove the only copy of
-    something (EXCHANGE_FORMAT_PLAN.md §9).
+    something.
     """
     if not config.get("write_legacy_text_outputs", True):
         return _DiscardedWriter()
@@ -320,6 +400,127 @@ def _frames_reextracted(config: Dict[str, Any], modality: str,
         log_fn("Now out of date after re-extracting the frames: " + ", ".join(stale))
 
 
+def _dataset_labels_onto_frames(config: Dict[str, Any], log_fn=None) -> None:
+    """For a flight of the BAMBI dataset whose labels were asked for: put
+    them on the frames that were just extracted.
+
+    The labels name frames of the published video; an extraction numbers
+    its own (:func:`core.bambi_dataset.after_extraction`). Never fails an
+    extraction.
+    """
+    from .core import bambi_dataset
+
+    target_folder = config.get("target_folder", "")
+    if not target_folder:
+        return
+    try:
+        bambi_dataset.after_extraction(target_folder, "t", log_fn)
+    except Exception as exc:  # noqa: BLE001 - the frames are there all the same
+        if log_fn:
+            log_fn("Warning: the labels of the BAMBI dataset could not be "
+                   f"put on the extracted frames ({exc})")
+
+
+def _only_labelled_boxes(target_folder: str, modality: str,
+                         log_fn=None) -> bool:
+    """True when a tracker found nothing to associate because every box of
+    the camera is hand-labelled - which is no error: label tracks are tracks
+    already, and the (empty) tracker run is recorded beside them."""
+    from .core import track_store
+
+    labelled = track_store.labelled_boxes(target_folder, modality)
+    if labelled and log_fn:
+        log_fn(f"All {labelled} box(es) of this camera are hand-labelled. "
+               "They are tracks already, so there is nothing for the "
+               "tracker to associate.")
+    return bool(labelled)
+
+
+def _camera_frames(target_folder: str, modality: str, log_fn=None):
+    """``(images, {frame: image file})`` of one camera's poses file; both
+    empty when it cannot be read.
+
+    The perpendicular steps took the first poses file they found - the
+    thermal one - whichever camera the boxes were from. A frame number of an
+    RGB box then picked the position and footprint of an unrelated thermal
+    frame, and the distance was measured from there.
+    """
+    path = os.path.join(target_folder, f"poses_{modality}.json")
+    if not os.path.exists(path):
+        if log_fn:
+            log_fn(f"Warning: poses_{modality}.json not found - the distances "
+                   "are measured to the whole route instead of to the part "
+                   "each frame saw")
+        return [], {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            images = json.load(fh).get("images", [])
+    except (OSError, ValueError) as exc:
+        if log_fn:
+            log_fn(f"Warning: could not read poses_{modality}.json: {exc}")
+        return [], {}
+    frame_to_image = {index: info.get("imagefile", "")
+                      for index, info in enumerate(images)
+                      if info.get("imagefile", "")}
+    if log_fn and frame_to_image:
+        log_fn(f"Mapped {len(frame_to_image)} frames to image filenames "
+               f"(poses_{modality}.json)")
+    return images, frame_to_image
+
+
+def _is_detection_id(value) -> bool:
+    """True for the id of a stored detection - not ``None``, and not the -1
+    an interpolated box carries."""
+    return value is not None and int(value) >= 0
+
+
+def _note_labelled_boxes(target_folder: str, modality: str,
+                         log_fn=None) -> None:
+    """Say that the hand-labelled boxes were left out of a tracker's input."""
+    from .core import track_store
+
+    labelled = track_store.labelled_boxes(target_folder, modality)
+    if labelled and log_fn:
+        log_fn(f"{labelled} hand-labelled box(es) are tracks already and "
+               "are not tracked again")
+
+
+def _extraction_interrupted(config: Dict[str, Any], modality: str,
+                            log_fn=None) -> None:
+    """Say what a video extraction that stopped half-way leaves behind.
+
+    A re-extraction replaces the frame images as it goes, while the frame
+    list (the poses file) is written at the end. Stopped in between - Abort,
+    an error - the folder holds some new images under the previous list.
+    Nothing to say on a first extraction, or when no images are written.
+    """
+    if config.get("no_images", False):
+        return
+    target_folder = config.get("target_folder", "")
+    if not os.path.isfile(os.path.join(target_folder,
+                                       f"poses_{modality}.json")):
+        return
+    if log_fn:
+        log_fn("Warning: the frame extraction did not finish. Some frame "
+               "images are already replaced while the frame list is still "
+               "the previous one - run the extraction again before using "
+               "the frames.")
+    _frames_reextracted(config, modality, log_fn)
+
+
+def _remove_earlier_frames(config: Dict[str, Any], frames_folder: str,
+                           images, log_fn=None) -> None:
+    """After a video extraction: drop the frames an earlier one left in
+    *frames_folder* that the new frame list does not name."""
+    if config.get("input_mode") == "photo" or config.get("no_images", False):
+        return
+    from .core import poses as poses_core
+    removed = poses_core.remove_unlisted_frames(frames_folder, images)
+    if removed and log_fn:
+        log_fn(f"Removed {removed} frame image(s) of an earlier extraction "
+               "that this one does not have")
+
+
 def _drop_duplicated(frame_indices, images, log_fn=None):
     """*frame_indices* without the duplicated (frozen thermal) frames.
 
@@ -342,7 +543,7 @@ def _record_stage(config: Dict[str, Any], stage: str, modality: str,
 
     A no-op on projects without a 6.0 store. Failures are deliberately not
     recorded: the previous state stays, and reconciliation against the folder
-    is what keeps the answer honest either way (EXCHANGE_FORMAT_PLAN.md §7).
+    is what keeps the answer honest either way.
     """
     from .core import stages, store
 
@@ -417,6 +618,21 @@ def _describe_frame_source(source: str) -> str:
     }.get(source, source)
 
 
+def _describe_frame_sources(sources: Dict[int, str]) -> str:
+    """:func:`_describe_frame_source` for the tracks of a run - one phrase
+    when they all agree, else each with the number of tracks it holds for."""
+    counts: Dict[str, int] = {}
+    for source in sources.values():
+        counts[source] = counts.get(source, 0) + 1
+    if not counts:
+        return "no tracks"
+    if len(counts) == 1:
+        return _describe_frame_source(next(iter(counts)))
+    return "; ".join(
+        f"{_describe_frame_source(source)}: {n} track(s)"
+        for source, n in sorted(counts.items(), key=lambda item: -item[1]))
+
+
 def _plugin_version() -> str:
     """The plugin version, read from ``metadata.txt``.
 
@@ -434,12 +650,62 @@ def _plugin_version() -> str:
     return ""
 
 
+class _SingleCameraHead:
+    """The classifier for the animals only one camera saw, when the task's
+    classifier reads both cameras ("matched") and the user chose "Fall back
+    to RGB / thermal".
+
+    A matched classifier takes both cameras' vectors side by side - twice
+    the width of one. The fallback used to hand it the one vector there was,
+    which it refuses, and the refusal ended the whole classification run. An
+    animal one camera saw is a question for the classifier of that camera,
+    so this opens the task's single-camera classifier - on first use, since
+    most flights have no such animal - and remembers a failure rather than
+    repeating it.
+    """
+
+    def __init__(self, open_head, modality: str, task: str, log_fn=None):
+        self._open = open_head
+        self.modality = modality
+        self._task = task
+        self._log = log_fn
+        self._head = None
+        self._tried = False
+        self.frames = 0
+
+    def get(self):
+        """The head, or ``None`` when there is none to fall back on."""
+        if not self._tried:
+            self._tried = True
+            try:
+                self._head = self._open()
+            except (ValueError, OSError, RuntimeError) as exc:
+                if self._log:
+                    self._log(
+                        f"{self._task}: no {self.modality} classifier to "
+                        f"fall back on for animals only one camera saw "
+                        f"({exc}) - they are skipped")
+        return self._head
+
+    def close(self) -> None:
+        if self._head is not None and hasattr(self._head, "close"):
+            self._head.close()
+        if self.frames and self._log:
+            self._log(f"{self._task}: {self.frames} frame(s) of animals only "
+                      f"one camera saw were classified by the "
+                      f"{self.modality} classifier")
+
+
 class CancelledException(Exception):
     """Exception raised when a processing step is cancelled."""
     pass
 
 
-class BambiProcessor(SurveyAnalyticsMixin):
+class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
+                     SurveyTrendMixin, SurveyReactionMixin,
+                     SurveyExportMixin,
+                     SurveyPositionMixin, SurveyReportMixin,
+                     EnvironmentMixin):
     """Main processing class for BAMBI wildlife detection pipeline."""
 
     # Default detection models per modality: HuggingFace repo, path of the
@@ -623,99 +889,51 @@ class BambiProcessor(SurveyAnalyticsMixin):
         return correction_for_frame_config(frame_idx, config)
 
     def download_default_model(self, log_fn=None, camera: str = "T") -> str:
-        """Download the default detection model from HuggingFace to the shared
-        ``bambi_deps/models/`` folder in the QGIS profile directory.
+        """The default detection model of *camera*, in the shared
+        ``bambi_deps/models/`` folder of the QGIS profile - downloaded from
+        Hugging Face where it is not there yet.
+
+        The file is the one this release was tested with
+        (:mod:`core.model_pins`): fetched at its pinned commit and checked
+        against its published size and SHA-256, also when it is already
+        there. It used to come from the repository's current state, and any
+        file over a megabyte passed - a model could change unnoticed, and a
+        download cut off half-way was used.
 
         :param log_fn: Optional logging function
         :param camera: Modality to fetch the model for ("T" thermal, "W" RGB)
-        :return: Path to the downloaded model
+        :return: Path to the model
         """
-        import urllib.parse
-        import requests
+        from .core import model_pins
 
         model_spec = self.DEFAULT_MODELS.get(camera, self.DEFAULT_MODELS["T"])
-
         models_folder = self._get_default_model_dir()
         os.makedirs(models_folder, exist_ok=True)
-
         model_path = os.path.join(models_folder, model_spec["filename"])
 
-        if os.path.exists(model_path):
-            # Check if file is not empty (incomplete download)
-            if os.path.getsize(model_path) > 1000000:  # > 1MB
-                if log_fn:
-                    log_fn(f"Model already exists at {model_path}")
-                return model_path
-            else:
-                # Remove incomplete file
-                os.remove(model_path)
-
-        if log_fn:
-            log_fn(f"Downloading model from HuggingFace: {model_spec['repo']}")
+        repo, remote = model_spec["repo"], model_spec["remote_path"]
+        pin = model_pins.pin_of(repo, remote)
+        url = model_pins.resolve_url(repo, remote)
+        if log_fn and not os.path.isfile(model_path):
+            log_fn(f"Downloading model from HuggingFace: {repo}")
             log_fn("This may take a few minutes...")
-
-        # Direct download URL from HuggingFace
-        url = f"https://huggingface.co/{model_spec['repo']}/resolve/main/{model_spec['remote_path']}"
-
         try:
-            # Validate URL scheme before downloading
-            _scheme = urllib.parse.urlparse(url).scheme
-            if _scheme not in ('https', 'http'):
-                raise ValueError(f"Unexpected URL scheme: {_scheme!r}")
-
-            def _write_stream(resp):
-                total_size = int(resp.headers.get('content-length', 0))
-                downloaded = 0
-                with open(model_path, 'wb') as f:
-                    for chunk in resp.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if log_fn and downloaded % 819200 == 0:
-                                if total_size > 0:
-                                    percent = min(100, (downloaded / total_size) * 100)
-                                    log_fn(f"Download progress: {percent:.1f}% ({downloaded // 1024} KB)")
-
-            # Try with SSL verification disabled first (for corporate networks)
-            try:
-                resp = requests.get(url, stream=True, verify=True, timeout=300)
-                resp.raise_for_status()
-                _write_stream(resp)
-            except Exception as e1:
-                if log_fn:
-                    log_fn(f"Download with custom SSL failed: {e1}")
-                    log_fn("Trying standard download...")
-                resp = requests.get(url, stream=True, timeout=300)
-                resp.raise_for_status()
-                _write_stream(resp)
-
-            # Verify download
-            if os.path.exists(model_path) and os.path.getsize(model_path) > 1000000:
-                if log_fn:
-                    log_fn(f"Model downloaded successfully to: {model_path}")
-                return model_path
-            else:
-                raise RuntimeError("Downloaded file is too small or missing")
-
+            path = model_pins.ensure(
+                model_path, url, pin, what="detection model",
+                min_size=1000000, log_fn=log_fn)
         except Exception as e:
-            # Clean up partial download
-            if os.path.exists(model_path):
-                try:
-                    os.remove(model_path)
-                except Exception:  # nosec B110
-                    pass
-
-            error_msg = (
+            from .core.redaction import redact
+            raise RuntimeError(
                 f"Failed to download model automatically.\n\n"
                 f"Please download manually:\n"
-                f"1. Go to: https://huggingface.co/{model_spec['repo']}\n"
-                f"2. Download: {model_spec['remote_path']}\n"
+                f"1. Download: {url}\n"
                 f"   (rename it to: {model_spec['filename']})\n"
-                f"3. Save to: {model_path}\n\n"
+                f"2. Save to: {model_path}\n\n"
                 f"Or specify a local model path in the Parameters tab.\n\n"
-                f"Error: {str(e)}"
-            )
-            raise RuntimeError(error_msg)
+                f"Error: {redact(e)}") from e
+        if log_fn:
+            log_fn(f"Detection model: {path}")
+        return path
 
     def _get_extraction_prerequisites(self, config: Dict[str, Any]):
         """Get common prerequisites for frame extraction.
@@ -997,18 +1215,27 @@ class BambiProcessor(SurveyAnalyticsMixin):
             # index stays the video's frame number (core.poses).
             from .core import poses as poses_core
             flag_duplicates = bool(config.get("flag_duplicate_frames", False))
-            with patch_frame_extraction_progress(progress_fn, total_frames, log_fn, cancel_check=cancel_check):
-                poses_core.extract_with_flag(
-                    extractor.extract,
-                    frames_folder_t, airdata_path, thermal_video_paths, thermal_srt_paths,
-                    flag_duplicates=flag_duplicates,
-                    origin=ad_origin, include_gps=True,
-                    skip=config.get("extract_skip", 0),
-                    limit=config.get("extract_limit"),
-                    sampling_rate=config.get("extract_sampling_rate") or 0,
-                    timezone=_video_tz,
-                    no_images=config.get("no_images", False),
-                )
+            try:
+                with patch_frame_extraction_progress(progress_fn, total_frames, log_fn, cancel_check=cancel_check):
+                    poses_core.extract_with_flag(
+                        extractor.extract,
+                        frames_folder_t, airdata_path, thermal_video_paths, thermal_srt_paths,
+                        flag_duplicates=flag_duplicates,
+                        origin=ad_origin, include_gps=True,
+                        skip=config.get("extract_skip", 0),
+                        limit=config.get("extract_limit"),
+                        sampling_rate=config.get("extract_sampling_rate") or 0,
+                        timezone=_video_tz,
+                        no_images=config.get("no_images", False),
+                        # The library keeps an image that is already there.
+                        # With another calibration or aspect ratio the same
+                        # frame is a different picture, so a re-extraction
+                        # left the old pixels under the new poses and mask.
+                        overwrite_existing=True,
+                    )
+            except Exception:
+                _extraction_interrupted(config, "t", log_fn)
+                raise
             video_flagging = flag_duplicates
 
         # Move poses.json written into frames_folder to target folder with suffix
@@ -1041,10 +1268,14 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     log_fn(f"{n_duplicated} duplicated (shutter) frames "
                            "flagged - kept in the frame list, skipped by the "
                            "image-based steps")
+            self._headings_to_the_map(target_poses_t, config, log_fn)
             with open(target_poses_t, 'r') as f:
                 poses_t = json.load(f)
             thermal_frames = len(poses_t.get("images", []))
+            _remove_earlier_frames(config, frames_folder_t,
+                                   poses_t.get("images"), log_fn)
             _frames_reextracted(config, "t", log_fn)
+            _dataset_labels_onto_frames(config, log_fn)
             if log_fn:
                 log_fn(f"Thermal extraction complete: {thermal_frames} frames")
                 _heading_msg = heading_check_message(poses_t, "Thermal")
@@ -1213,16 +1444,23 @@ class BambiProcessor(SurveyAnalyticsMixin):
             if log_fn:
                 log_fn(f"Processing {total_frames} frames...")
 
-            with patch_frame_extraction_progress(progress_fn, total_frames, log_fn, cancel_check=cancel_check):
-                extractor.extract(
-                    frames_folder_w, airdata_path, rgb_video_paths, rgb_srt_paths,
-                    origin=ad_origin, include_gps=True,
-                    skip=config.get("extract_skip", 0),
-                    limit=config.get("extract_limit"),
-                    sampling_rate=config.get("extract_sampling_rate") or 0,
-                    timezone=_video_tz,
-                    no_images=config.get("no_images", False),
-                )
+            try:
+                with patch_frame_extraction_progress(progress_fn, total_frames, log_fn, cancel_check=cancel_check):
+                    extractor.extract(
+                        frames_folder_w, airdata_path, rgb_video_paths, rgb_srt_paths,
+                        origin=ad_origin, include_gps=True,
+                        skip=config.get("extract_skip", 0),
+                        limit=config.get("extract_limit"),
+                        sampling_rate=config.get("extract_sampling_rate") or 0,
+                        timezone=_video_tz,
+                        no_images=config.get("no_images", False),
+                        # see extract_thermal_frames: an image that is
+                        # already there is otherwise kept as it is
+                        overwrite_existing=True,
+                    )
+            except Exception:
+                _extraction_interrupted(config, "w", log_fn)
+                raise
 
         # Move poses.json written into frames_folder to target folder with suffix
         poses_in_frames = os.path.join(frames_folder_w, "poses.json")
@@ -1246,9 +1484,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         # Log frame count from poses file
         if os.path.exists(target_poses_w):
+            self._headings_to_the_map(target_poses_w, config, log_fn)
             with open(target_poses_w, 'r') as f:
                 poses_w = json.load(f)
             rgb_frames = len(poses_w.get("images", []))
+            _remove_earlier_frames(config, frames_folder_w,
+                                   poses_w.get("images"), log_fn)
             _frames_reextracted(config, "w", log_fn)
             if log_fn:
                 log_fn(f"RGB extraction complete: {rgb_frames} frames")
@@ -1331,8 +1572,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 origin = dem_metadata.get("origin", [0, 0, 0])
                 coord_offset_x = float(origin[0])
                 coord_offset_y = float(origin[1])
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem(
+                    f"The DEM metadata {dem_metadata_path} could not be read: the flight route is placed "
+                    f"without the DEM's origin")
         elif dem_path:
             auto_metadata_path = dem_path.replace(".gltf", ".json").replace(".glb", ".json")
             if os.path.exists(auto_metadata_path):
@@ -1342,8 +1585,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     origin = dem_metadata.get("origin", [0, 0, 0])
                     coord_offset_x = float(origin[0])
                     coord_offset_y = float(origin[1])
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.problem(
+                        f"The DEM metadata {auto_metadata_path} could not be read: the flight route is "
+                        f"placed without the DEM's origin")
 
         if coord_offset_x != 0 or coord_offset_y != 0:
             if abs(coord_offset_x) <= 180 and abs(coord_offset_y) <= 90:
@@ -1568,7 +1813,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
             fovy = fovy[0]
         fovy = float(fovy)
 
-        yaw_deg = float(image_metadata.get("rotation", [0, 0, 0])[2]) % 360.0
+        from .core import grid_north
+        yaw_deg = grid_north.map_heading(image_metadata)
 
         half_h = altitude * math.tan(math.radians(fovy / 2.0))
         fov_x = 2.0 * math.atan(aspect_ratio * math.tan(math.radians(fovy / 2.0)))
@@ -1795,31 +2041,15 @@ class BambiProcessor(SurveyAnalyticsMixin):
                         dem_meta = json.load(f)
                     origin = dem_meta.get("origin", [0, 0, 0])
                     x_offset, y_offset = float(origin[0]), float(origin[1])
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.problem(
+                        f"The DEM metadata {dem_meta_path} could not be read: distances are computed "
+                        f"without the DEM's origin")
 
-        # Load poses for frame→image mapping AND camera FOV computation
-        poses_images = []
-        frame_to_image: Dict[int, str] = {}
-        for suffix in ("t", "w"):
-            poses_path = os.path.join(target_folder, f"poses_{suffix}.json")
-            if os.path.exists(poses_path):
-                try:
-                    with open(poses_path, 'r') as f:
-                        poses = json.load(f)
-                    for idx, img_info in enumerate(poses.get("images", [])):
-                        imagefile = img_info.get("imagefile", "")
-                        if imagefile:
-                            frame_to_image[idx] = imagefile
-                    if frame_to_image:
-                        poses_images = poses.get("images", [])
-                        if log_fn:
-                            log_fn(f"Mapped {len(frame_to_image)} frames to image filenames "
-                                   f"(poses_{suffix}.json)")
-                        break
-                except Exception as e:
-                    if log_fn:
-                        log_fn(f"Warning: could not read poses_{suffix}.json: {e}")
+        # The frames of the camera the detections are from: their image
+        # names, and the camera position and footprint of each.
+        poses_images, frame_to_image = _camera_frames(
+            target_folder, det_suffix, log_fn)
 
         if progress_fn:
             progress_fn(20)
@@ -2153,8 +2383,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
     def _embed_modality(self, config: Dict[str, Any], suffix: str,
                         progress_fn=None, log_fn=None, cancel_check=None):
         """Embed one camera's tracked crops."""
-        from .core import (classification, classification_store,
-                           embedding_files, geo_crops, track_store)
+        from .core import classification, track_store
 
         camera_name = _modality_label(suffix)
         target_folder = config["target_folder"]
@@ -2204,13 +2433,48 @@ class BambiProcessor(SurveyAnalyticsMixin):
             size=int(config.get("classification_crop_size", 224)),
             letterbox=bool(config.get("classification_letterbox", True)))
 
-        backbone = classification.Backbone(
-            model_id=config.get("classification_backbone", ""),
-            models_dir=self._get_default_model_dir(),
-            token=config.get("hf_token", ""),
-            device=config.get("classification_device", "auto"),
-            fp16=bool(config.get("classification_fp16", True)),
-            log_fn=log_fn)
+        # A custom embedder (core.custom_models) stands in for DINOv3;
+        # cropping, storage and resuming stay the same.
+        from .core import custom_models
+        custom_spec = (config.get("custom_implementations") or {}).get(
+            "embedder")
+        custom_embedder = custom_models.is_custom(custom_spec)
+        if custom_embedder:
+            backbone = custom_models.Embedder(
+                custom_models.open_implementation(
+                    custom_spec, custom_models.EMBEDDER,
+                    self._custom_context(config, custom_models.EMBEDDER,
+                                         suffix, log_fn)),
+                crop_size=crop_config.size)
+        else:
+            backbone = classification.Backbone(
+                model_id=config.get("classification_backbone", ""),
+                models_dir=self._get_default_model_dir(),
+                token=config.get("hf_token", ""),
+                device=config.get("classification_device", "auto"),
+                fp16=bool(config.get("classification_fp16", True)),
+                log_fn=log_fn)
+        try:
+            self._embed_with(
+                backbone, config, suffix, rows, images, image_of_frame,
+                frames_folder, rasters, geo_boxes, crop_config, projection,
+                progress_fn, log_fn, cancel_check)
+        finally:
+            if custom_embedder:
+                backbone.close()
+
+    def _embed_with(self, backbone, config, suffix, rows, images,
+                    image_of_frame, frames_folder, rasters, geo_boxes,
+                    crop_config, projection, progress_fn=None, log_fn=None,
+                    cancel_check=None):
+        """Embed *rows* with *backbone* - DINOv3
+        (``classification.Backbone``) or a custom embedder
+        (``custom_models.Embedder``)."""
+        from .core import (classification, classification_store,
+                           embedding_files, geo_crops)
+
+        camera_name = _modality_label(suffix)
+        target_folder = config["target_folder"]
 
         if log_fn:
             log_fn(f"Embedding {camera_name} crops with "
@@ -2276,6 +2540,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
                            "in the backbone) and will be recomputed")
 
         boxes = {row["detection_id"]: row for row in rows}
+        ids_of_frame: Dict[int, set] = {}
+        for row in rows:
+            ids_of_frame.setdefault(row["frame"], set()).add(
+                int(row["detection_id"]))
         pending = classification_store.pending_ids(
             target_folder, suffix, run_id,
             [row["detection_id"] for row in rows])
@@ -2294,7 +2562,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
             log_fn(f"{len(pending)} of {len(rows)} detection(s) still need "
                    f"embedding, across {len(by_frame)} frame(s)")
 
-        batch_size = int(config.get("classification_batch_size", 16))
+        batch_size = int(getattr(backbone, "batch_size", 0) or config.get(
+            "classification_batch_size", 16))
+        with_items = hasattr(backbone, "implementation")
         done = 0
         skipped_frames = 0
         frozen_frames = 0
@@ -2363,14 +2633,26 @@ class BambiProcessor(SurveyAnalyticsMixin):
             vectors = {}
             for start in range(0, len(crops), batch_size):
                 chunk = crops[start:start + batch_size]
-                embedded = backbone.embed(chunk)
+                if with_items:
+                    # a custom embedder is told what each crop is
+                    embedded = backbone.embed(chunk, [
+                        {"detection_id": detection_id,
+                         "track_id": boxes[detection_id].get("track_id"),
+                         "frame": frame,
+                         "box": tuple(boxes[detection_id].get(key)
+                                      for key in ("x1", "y1", "x2", "y2"))}
+                        for detection_id in ids[start:start + batch_size]])
+                else:
+                    embedded = backbone.embed(chunk)
                 for offset, vector in enumerate(embedded):
                     vectors[ids[start + offset]] = vector
 
+            # Beside the vectors the frame already has: only what was
+            # pending is computed, and writing those alone dropped the rest.
             embedding_files.write_frame(
                 embedding_files.frame_path(
                     target_folder, suffix, projection, frame, imagefile),
-                vectors)
+                vectors, keep=ids_of_frame.get(frame, ()))
             # Recorded per frame, so an interrupted run resumes from exactly
             # what it finished rather than starting again.
             classification_store.record_embedded(
@@ -2479,6 +2761,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
         # (_open_head) rather than up front.
         run = classification_store.active_embedding_run(target_folder, suffix)
         projection = run["projection"] if run is not None else None
+        if run is not None:
+            # The classifiers read the vectors that are there: their width
+            # and who made them (_open_head).
+            config = dict(config,
+                          classification_backbone_dim=int(run["dim"]),
+                          classification_embedded_by=run["backbone"])
         rows = track_store.load_pixel_tracks(target_folder, suffix)
         if not rows:
             raise ValueError(f"No {camera_name} tracks found.")
@@ -2601,10 +2889,13 @@ class BambiProcessor(SurveyAnalyticsMixin):
         clear_annotations = tuple(
             (models.get("occlusion") or {}).get("clear_values") or (0,))
 
+        # Decided frame by frame, and recorded track by track: one track may
+        # have calls of the occlusion classifier, the next hand annotations,
+        # a third nothing at all.
         voting_frames: Dict[int, List[int]] = {}
-        frame_source = classification.FRAMES_FROM_ALL
+        frame_source: Dict[int, str] = {}
         for track_id, members in by_track.items():
-            chosen, frame_source = classification.visible_detections(
+            chosen, frame_source[track_id] = classification.visible_detections(
                 [row["detection_id"] for row in members],
                 head_labels=occlusion_labels, annotated=annotated,
                 clear_head_labels=clear_head,
@@ -2615,7 +2906,14 @@ class BambiProcessor(SurveyAnalyticsMixin):
         if log_fn:
             total = sum(len(v) for v in voting_frames.values())
             log_fn(f"{total} of {len(rows)} frame(s) will vote "
-                   f"({_describe_frame_source(frame_source)})")
+                   f"({_describe_frame_sources(frame_source)})")
+            unlabelled = 0 if use_all_frames else \
+                classification.unlabelled_voters(
+                    voting_frames, occlusion_labels, annotated)
+            if unlabelled and (occlusion_labels or annotated):
+                log_fn(f"{unlabelled} of them have no occlusion label - "
+                       "neither from the occlusion classifier nor by hand - "
+                       "and vote unfiltered")
 
         # -- species, then the demographic heads over the same frames -------
         # Sex and life stage both reuse exactly the species frames, and both
@@ -2890,9 +3188,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
             log_fn(f"{len(called_by_model)} animal(s) were called by a "
                    "life-stage classifier and are left as they are")
 
-        # Only the species set to Size-based take a verdict from the
-        # measurement; the rest still count towards the cohort statistics,
-        # because removing them would shift everyone else's score.
+        # What each animal is: the species classifier's call, the track's
+        # own species, and failing both what the detector called most of its
+        # boxes (track_store.animal_species) - it decides both whether the
+        # animal is measured (only the species set to Size-based are) and
+        # which animals it is compared with.
+        from .core import label_store, store as _store
         species_names = self._species_names_of_labels(config, target_folder)
         species_of_track = {
             int(row["track_id"]): species_names(row["label"]) for row in
@@ -2901,6 +3202,25 @@ class BambiProcessor(SurveyAnalyticsMixin):
         for track_id, name in self._named_track_species(
                 target_folder, suffix).items():
             species_of_track.setdefault(track_id, name)
+        vocabulary = label_store.vocabulary(target_folder) or {}
+        named = {int(row["species_id"]): row["name"]
+                 for row in vocabulary.get("species", [])
+                 if int(row["species_id"]) > 0}
+        animal_species = track_store.animal_species(target_folder, suffix)
+        for track_id, species_id in animal_species.items():
+            if species_id in named:
+                species_of_track.setdefault(track_id, named[species_id])
+        # "animal", "unknown" and "not-an-animal" are no species: a track
+        # that carries one is among the unidentified - and must not count
+        # as "a species is known for this flight", after which only the
+        # identified animals would be measured.
+        species_of_track = {
+            track_id: name for track_id, name in species_of_track.items()
+            if name in named.values()}
+        # A track that is no animal has no size worth comparing.
+        no_animal = {track_id for track_id, species_id
+                     in animal_species.items()
+                     if species_id == _store.NOT_AN_ANIMAL_SPECIES_ID}
         if species_of_track:
             to_measure = {track_id for track_id, name
                           in species_of_track.items() if name in measured}
@@ -2934,6 +3254,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 source = life_stage.AREA_GEO
         if not areas:
             areas = life_stage.track_areas(rows, geo=False)
+        areas = {track_id: entry for track_id, entry in areas.items()
+                 if track_id not in no_animal}
 
         if log_fn:
             log_fn(f"Measuring {len(areas)} individual(s) on the {source} "
@@ -2956,26 +3278,40 @@ class BambiProcessor(SurveyAnalyticsMixin):
                      target_folder, suffix, "sex")
                  if row["label"].lower() == "male"]
 
-        # The cohort keeps every animal - a robust median over the whole herd
-        # is the point - but only the ones set to be measured, and not already
-        # called by a classifier, take a verdict from it.
+        # A cohort keeps every animal of its species - a robust median over
+        # the whole herd is the point - but only the ones set to be measured,
+        # and not already called by a classifier, take a verdict from it.
         def _takes_a_verdict(track_id):
             if track_id in called_by_model:
                 return False
             return to_measure is None or track_id in to_measure
 
-        found = [item for item in life_stage.assess(areas, settings,
-                                                    adults=males)
-                 if _takes_a_verdict(item.track_id)]
-        if log_fn:
-            log_fn(life_stage.explain(found, settings, source))
+        # Each animal among its own kind: a roe deer is half a red deer at
+        # any age, and measured against a herd of them an adult roe deer is
+        # exactly the low outlier the rule looks for. The animals nobody
+        # identified are compared with each other.
+        groups = life_stage.cohorts(areas, species_of_track)
+        found, ratios, cohort_of = [], {}, {}
+        for name in sorted(groups, key=str):
+            members = groups[name]
+            assessed = life_stage.assess(members, settings, adults=males)
+            taken = [item for item in assessed
+                     if _takes_a_verdict(item.track_id)]
+            wanted = any(_takes_a_verdict(track_id) for track_id in members)
+            if log_fn and wanted:
+                label = name or ("no known species" if len(groups) > 1
+                                 else "")
+                log_fn(life_stage.explain(taken, settings, source,
+                                          cohort=label, size=len(members)))
+            found.extend(taken)
+            ratios.update(life_stage.cohort_ratio(assessed))
+            for item in taken:
+                cohort_of[item.track_id] = (name, len(members))
 
         if not found and not from_model:
             if progress_fn:
                 progress_fn(100)
             return
-
-        ratios = life_stage.cohort_ratio(found)
         classification_store.record_track_predictions(
             target_folder, suffix, classification_store.LIFE_STAGE,
             from_model + [{
@@ -2987,7 +3323,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 "model": classification_store.SIZE_MODEL,
                 "evidence": {
                     "area": item.area, "z": item.z, "gap": item.gap,
+                    "separation": item.separation,
                     "cohort_ratio": ratios.get(item.track_id),
+                    "cohort": cohort_of[item.track_id][0],
+                    "cohort_size": cohort_of[item.track_id][1],
                     "frames": item.frames, "source": source,
                     "low_outlier": item.low_outlier,
                 },
@@ -3007,15 +3346,31 @@ class BambiProcessor(SurveyAnalyticsMixin):
     _HEAD_BATCH = {"embeddings": 1024, "crops": 64}
 
     def _predict_in_batches(self, head, resolver, detection_ids, modality_in,
-                            unmatched, progress=None, cancel_check=None):
+                            unmatched, progress=None, cancel_check=None,
+                            fallback=None, via=None):
         """Per-frame calls for *detection_ids*, a batch at a time.
 
+        :param fallback: a :class:`_SingleCameraHead` for the animals only
+            one camera saw (see there); ``None`` skips them
+        :param via: filled with ``detection_id -> (modality, model file)``
+            for every frame the fallback classified, so the record of a
+            frame names what actually called it
         :return: ``(usable ids, calls)`` - the detections that had an input
             (a vector or a crop), and their ``(class_index, probability)``
+            in terms of *head*'s classes
         """
+        from .core import classification
+
         size = self._HEAD_BATCH.get(getattr(head, "input", "embeddings"),
                                     1024)
-        usable, calls = [], []
+        # A built-in matched head takes pairs only; what has no pair is
+        # the fallback's (a custom implementation is handed what there is,
+        # as its contract says).
+        reads_vectors = getattr(head, "input", "embeddings") == "embeddings"
+        built_in = not hasattr(head, "implementation")
+        pairs_only = modality_in == "matched" and built_in and reads_vectors
+        rule = classification.UNMATCHED_SKIP if pairs_only else unmatched
+        usable, calls, without_pair = [], [], []
         total = len(detection_ids)
         for start in range(0, total, size):
             if cancel_check and cancel_check():
@@ -3023,8 +3378,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
             ids, features = [], []
             for detection_id in detection_ids[start:start + size]:
                 vector = self._head_input(head, resolver, detection_id,
-                                          modality_in, unmatched)
+                                          modality_in, rule)
                 if vector is None:
+                    if pairs_only:
+                        without_pair.append(detection_id)
                     continue
                 ids.append(detection_id)
                 features.append(vector)
@@ -3033,7 +3390,78 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 usable.extend(ids)
             if progress is not None and total:
                 progress(min(1.0, (start + size) / total))
+
+        if without_pair and fallback is not None:
+            ids, more = self._predict_single_camera(
+                head, resolver, without_pair, fallback, size, via,
+                cancel_check)
+            usable.extend(ids)
+            calls.extend(more)
         return usable, calls
+
+    @staticmethod
+    def _predict_single_camera(head, resolver, detection_ids, fallback, size,
+                               via=None, cancel_check=None):
+        """Calls of the single-camera classifier for *detection_ids*, in
+        terms of *head*'s classes (matched by name - the two classifiers
+        need not list them in the same order; a class *head* does not know
+        is no call)."""
+        ids, vectors = [], []
+        for detection_id in detection_ids:
+            vector = resolver.resolve(detection_id, fallback.modality)
+            if vector is not None:
+                ids.append(detection_id)
+                vectors.append(vector)
+        other = fallback.get() if ids else None
+        if other is None:
+            return [], []
+
+        index_of = {label: index for index, label in enumerate(head.classes)}
+        model = os.path.basename(getattr(other, "path", "") or "")
+        usable, calls = [], []
+        for start in range(0, len(ids), size):
+            if cancel_check and cancel_check():
+                raise CancelledException("Classification cancelled")
+            chunk = ids[start:start + size]
+            for detection_id, (index, probability) in zip(
+                    chunk, other.predict(vectors[start:start + size])):
+                label = (other.classes[index]
+                         if index < len(other.classes) else None)
+                if label not in index_of:
+                    continue
+                usable.append(detection_id)
+                calls.append((index_of[label], probability))
+                if via is not None:
+                    via[detection_id] = (fallback.modality, model)
+        fallback.frames += len(usable)
+        return usable, calls
+
+    def _single_camera_fallback(self, config, task, spec, modality_in,
+                                unmatched, projection, log_fn=None):
+        """A :class:`_SingleCameraHead` for *task*, or ``None`` when the
+        task's classifier does not read both cameras, the user chose to
+        skip unmatched animals, or the classifier is a file or an
+        implementation of the user's own - which has no single-camera
+        counterpart to fall back on."""
+        from .core import classification, custom_models
+
+        if modality_in != "matched" or unmatched not in (
+                classification.UNMATCHED_RGB, classification.UNMATCHED_THERMAL):
+            return None
+        source = spec.get("model", "default")
+        if source == custom_models.SOURCE:
+            return None       # handed what there is, as its contract says
+        if source == "custom":
+            if log_fn:
+                log_fn(f"{task}: 'fall back to {unmatched}' needs the "
+                       "published single-camera classifier; with a model "
+                       "file of your own, animals only one camera saw are "
+                       "skipped")
+            return None
+        return _SingleCameraHead(
+            lambda: self._open_head(config, task, spec, unmatched,
+                                    projection, log_fn)[0],
+            unmatched, task, log_fn)
 
     def _run_head(self, config, target_folder, suffix, task, spec,
                   detection_ids, resolver, unmatched, projection, log_fn,
@@ -3051,11 +3479,16 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 f"{task} is a per-frame call. Use a frame-level classifier "
                 "for it.")
 
+        fallback = self._single_camera_fallback(
+            config, task, spec, modality_in, unmatched, projection, log_fn)
+        via: Dict[int, tuple] = {}
         usable, calls = self._predict_in_batches(
             head, resolver, list(detection_ids), modality_in, unmatched,
-            progress, cancel_check)
+            progress, cancel_check, fallback=fallback, via=via)
         if hasattr(head, "close"):
             head.close()
+        if fallback is not None:
+            fallback.close()
 
         if not usable:
             if log_fn:
@@ -3067,11 +3500,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
         for detection_id, (index, probability) in zip(usable, calls):
             label = classes[index] if index < len(classes) else str(index)
             labels[detection_id] = label
+            called_by = via.get(
+                detection_id, (modality_in, os.path.basename(head.path)))
             predictions.append({
                 "detection_id": detection_id, "label": label,
                 "class_index": index, "prob": probability,
-                "modality_in": modality_in,
-                "model": os.path.basename(head.path),
+                "modality_in": called_by[0], "model": called_by[1],
             })
 
         classification_store.record_frame_predictions(
@@ -3104,6 +3538,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
         # Sex is chosen per species, so its heads are opened lazily and cached
         # - a flight with three species uses three different classifiers.
         heads: Dict[str, Any] = {}
+        # ... and with each, the single-camera classifier for the animals
+        # only one camera saw; which of the two called a frame is recorded.
+        fallbacks: Dict[str, Any] = {}
+        via: Dict[int, tuple] = {}
 
         for position, (track_id, members) in enumerate(
                 sorted(by_track.items())):
@@ -3140,6 +3578,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 heads[key] = self._open_head(
                     config, task, spec_for_track, modality_in, projection,
                     log_fn)
+                fallbacks[key] = self._single_camera_fallback(
+                    config, task, spec_for_track, modality_in, unmatched,
+                    projection, log_fn)
             head, _dim = heads[key]
 
             track_level = getattr(head, "level", "frame") == "track"
@@ -3156,7 +3597,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
             else:
                 usable, calls = self._predict_in_batches(
                     head, resolver, list(chosen), modality_in, unmatched,
-                    cancel_check=cancel_check)
+                    cancel_check=cancel_check, fallback=fallbacks.get(key),
+                    via=via)
             if not usable:
                 continue
 
@@ -3178,7 +3620,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     "fraction": probability,
                     "modality_in": modality_in,
                     "model": os.path.basename(head.path),
-                    "evidence": {"frames": frame_source,
+                    "evidence": {"frames": frame_source.get(track_id, ""),
                                  "class_index": index, "level": "track"},
                 })
                 continue
@@ -3187,11 +3629,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
             for detection_id, (index, probability) in zip(usable, calls):
                 label = classes[index] if index < len(classes) else str(index)
                 per_frame.append((index, label))
+                called_by = via.get(
+                    detection_id, (modality_in, os.path.basename(head.path)))
                 frame_rows.append({
                     "detection_id": detection_id, "label": label,
                     "class_index": index, "prob": probability,
-                    "modality_in": modality_in,
-                    "model": os.path.basename(head.path),
+                    "modality_in": called_by[0], "model": called_by[1],
                 })
 
             vote = classification.quorum_vote(per_frame, quorum, min_frames)
@@ -3208,13 +3651,16 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 "votes": vote.votes, "n": vote.n, "fraction": vote.fraction,
                 "modality_in": modality_in,
                 "model": os.path.basename(head.path),
-                "evidence": {"frames": frame_source,
+                "evidence": {"frames": frame_source.get(track_id, ""),
                              "class_index": vote.class_index},
             })
 
         for opened, _dim in heads.values():
             if hasattr(opened, "close"):
                 opened.close()
+        for fallback in fallbacks.values():
+            if fallback is not None:
+                fallback.close()
 
         classification_store.record_frame_predictions(
             target_folder, suffix, task, frame_rows)
@@ -3304,8 +3750,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         return classification.CropResolver(
             suffix, boxes["t"], boxes["w"], partner_of_primary, read_image,
             world_boxes=world_boxes, to_pixel=geo_crops.geo_box_to_pixel,
-            config=
-            classification.CropConfig(
+            config=classification.CropConfig(
                 padding=float(config.get("classification_crop_padding", 0.25)),
                 size=int(config.get("classification_crop_size", 224)),
                 letterbox=bool(config.get("classification_letterbox", True))))
@@ -3357,18 +3802,30 @@ class BambiProcessor(SurveyAnalyticsMixin):
             if not os.path.isfile(path):
                 raise FileNotFoundError(f"{task} classifier not found: {path}")
         else:
+            made_by = config.get("classification_embedded_by", "")
+            if custom_models.is_custom_backbone(made_by):
+                raise ValueError(
+                    f"The embeddings were computed by {made_by}, and the "
+                    f"published {task} classifier reads DINOv3 vectors. "
+                    "Choose a classifier trained on these embeddings for "
+                    f"{task} in the Classification tab (a custom model or "
+                    "a custom implementation), or compute the embeddings "
+                    "with DINOv3.")
             repo = hf_access.default_head_repo(task)
             if not repo:
                 raise ValueError(
                     f"There is no default {task} classifier yet. Choose a "
                     "custom model in the Classification tab, or switch this "
                     "task off.")
-            path = hf_access.head_local_path(
-                models_dir, task, projection, modality_in)
-            if not os.path.isfile(path):
-                path = self._download_head(
-                    repo, task, projection, modality_in, path,
-                    config.get("hf_token", ""), log_fn)
+            # The published classifier as this release was tested with it:
+            # downloaded where missing, and replaced where the file here is
+            # another version (hf_access.ensure_head).
+            path = hf_access.ensure_head(
+                repo, task, projection, modality_in,
+                hf_access.head_local_path(
+                    models_dir, task, projection, modality_in),
+                config.get("hf_token", ""), log_fn,
+                download=self._download_head)
 
         dim = hf_access.feature_dim(
             modality_in, int(config.get("classification_backbone_dim",
@@ -3590,27 +4047,14 @@ class BambiProcessor(SurveyAnalyticsMixin):
                         dem_meta = json.load(f)
                     origin = dem_meta.get("origin", [0, 0, 0])
                     x_offset, y_offset = float(origin[0]), float(origin[1])
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.problem(
+                        f"The DEM metadata {dem_meta_path} could not be read: distances are computed "
+                        f"without the DEM's origin")
 
-        # Load poses for frame→image mapping AND camera FOV computation
-        poses_images = []
-        frame_to_image: Dict[int, str] = {}
-        for suffix in ("t", "w"):
-            poses_path = os.path.join(target_folder, f"poses_{suffix}.json")
-            if os.path.exists(poses_path):
-                try:
-                    with open(poses_path, 'r') as f:
-                        poses = json.load(f)
-                    for idx, img_info in enumerate(poses.get("images", [])):
-                        imagefile = img_info.get("imagefile", "")
-                        if imagefile:
-                            frame_to_image[idx] = imagefile
-                    if frame_to_image:
-                        poses_images = poses.get("images", [])
-                        break
-                except Exception:  # nosec B110
-                    pass
+        # The frames of the camera the tracks are from.
+        poses_images, frame_to_image = _camera_frames(
+            target_folder, trk_suffix, log_fn)
 
         if progress_fn:
             progress_fn(20)
@@ -3622,7 +4066,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         # From the store: its track ids are the ones every other consumer uses,
         # and it applies the population filter - so false positives never
-        # reach the distance sampling that reads these distances (§8.2); the
+        # reach the distance sampling that reads these distances; the
         # survey's species filter is applied there, by class. The CSVs know nothing of either.
         from .core import analytics_source, store as _store
 
@@ -3707,7 +4151,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
             results.append({
                 'track_id': track_id,
                 # Which detection the distance was measured from, so the row
-                # can be traced back rather than re-derived (§1.2a).
+                # can be traced back rather than re-derived.
                 'detection_id': last.get('detection_id'),
                 'last_frame': frame_idx,
                 'last_image': last_image,
@@ -3777,7 +4221,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         Every step reads its input from the store. The 5.x text files are no
         longer read - they are written for external scripts, and a project can
         turn that off - so "the text file is there" says nothing about whether
-        the step can run (EXCHANGE_FORMAT_PLAN.md §11).
+        the step can run.
         """
         from .core import store as _store
 
@@ -4117,7 +4561,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
         processed = 0
 
         # Rows for the 6.0 store, collected alongside the legacy text output so
-        # both paths see exactly the same boxes (dual-write parity, §10).
+        # both paths see exactly the same boxes: the text file and the store
+        # are written from one list, and compared afterwards.
         store_rows = []
 
         # Write detection results
@@ -4232,12 +4677,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
             custom.close()
         if on_geotiffs and log_fn:
             if missing_rasters:
+                why = (" - ALFS integrals exist for the central frames "
+                       "of sampling mode only"
+                       if rasters.kind == raster_sources.ALFS else
+                       " - export them to include them")
                 log_fn(f"{missing_rasters} selected frame(s) have no raster "
-                       "of their own and were skipped"
-                       + (" - ALFS integrals exist for the central frames "
-                          "of sampling mode only"
-                          if rasters.kind == raster_sources.ALFS else
-                          " - export them to include them"))
+                       f"of their own and were skipped{why}")
             if outside_frame:
                 log_fn(f"{outside_frame} box(es) could not be placed in "
                        "their camera frame (outside the DEM or the frame) "
@@ -4335,6 +4780,67 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         return alfs_runtime.apply_selection(config, log_fn=log_fn)
 
+    @staticmethod
+    def _headings_to_the_map(poses_path, config, log_fn=None) -> None:
+        """After an extraction: give every pose the angle between the map's
+        north and true north where it was taken, so that its heading -
+        measured from true north - is used as what it is (core.grid_north).
+
+        Off with ``correct_grid_convergence`` unticked: the headings are
+        then used as bearings on the map, as up to 9.0.
+        """
+        from .core import grid_north
+
+        if not config.get("correct_grid_convergence", True):
+            if log_fn:
+                log_fn("Headings are used as bearings on the map (grid "
+                       "convergence not taken into account).")
+            return
+        epsg = config.get("target_epsg", 32633)
+        try:
+            angle = grid_north.record(poses_path, epsg)
+        except Exception as exc:  # noqa: BLE001 - the poses stay as they are
+            if log_fn:
+                log_fn(f"Warning: the grid convergence could not be worked "
+                       f"out ({exc}); headings are used as bearings on the "
+                       "map.")
+            return
+        if log_fn is None:
+            return
+        if angle is None:
+            log_fn("The frames carry no geographic position: headings are "
+                   "used as bearings on the map.")
+            return
+        log_fn(f"{grid_north.describe(angle, epsg)}; the headings are "
+               "turned accordingly.")
+        z = (config.get("rotation") or {}).get("z", 0.0)
+        hint = grid_north.correction_hint(z, angle)
+        if hint:
+            log_fn(hint)
+
+    @staticmethod
+    def _say_if_headings_are_true_north(poses, config, log_fn=None) -> None:
+        """One line in the log for poses extracted before headings were
+        turned to the map's north."""
+        from .core import grid_north
+
+        if log_fn is None:
+            return
+        note = grid_north.note_for_older_poses(
+            poses, config.get("target_epsg", 32633))
+        if note:
+            log_fn(note)
+
+    @staticmethod
+    def _say_if_the_mesh_is_shifted(dem_json, log_fn=None) -> None:
+        """One line in the log for an elevation mesh made before its
+        heights were put at the cell centres (core.dem_mesh)."""
+        from .core import dem_mesh
+
+        note = dem_mesh.stale_note(dem_json)
+        if note and log_fn:
+            log_fn(note)
+
     def run_georeference(self, config: Dict[str, Any], progress_fn=None, log_fn=None, cancel_check=None):
         """Geo-reference detections using DEM.
 
@@ -4369,6 +4875,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         dem_json_path = dem_path.replace(".gltf", ".json").replace(".glb", ".json")
         with open(dem_json_path, 'r') as f:
             dem_json = json.load(f)
+        self._say_if_the_mesh_is_shifted(dem_json, log_fn)
 
         x_offset = dem_json["origin"][0]
         y_offset = dem_json["origin"][1]
@@ -4399,6 +4906,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         poses_file = os.path.join(target_folder, f"poses_{camera_suffix}.json")
         with open(poses_file, 'r') as f:
             poses = json.load(f)
+        self._say_if_headings_are_true_north(poses, config, log_fn)
 
         # Get input resolution from first extracted frame
         input_resolution = None
@@ -4601,7 +5109,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         # Mirror into the store, keyed on detection_id. A detection that could
         # not be placed is recorded as a failure rather than dropped, so every
-        # detection stays accounted for (§3.2).
+        # detection stays accounted for.
         if any(det.get("detection_id") for det in detections):
             track_store.record_georeference(
                 target_folder, camera_suffix,
@@ -4661,24 +5169,23 @@ class BambiProcessor(SurveyAnalyticsMixin):
                    f"entry (detection ran on more frames than were extracted).")
 
     def run_trex_import(self, config: Dict[str, Any], progress_fn=None, log_fn=None, cancel_check=None):
-        """Import TRex .npz tracklets and geo-reference them against the DEM.
+        """Import TRex ``.npz`` tracklets: boxes, tracks and their positions.
 
-        Reads TRex tracklet files, optionally undistorts bounding-box coordinates from
-        raw video pixel space to undistorted square-frame space, then geo-references
-        each detection against the DEM mesh using the per-frame poses.  Outputs are
-        written into the same folder structure as the regular detection pipeline so that
-        all downstream steps (Add Tracks to QGIS, perpendicular distance, etc.) work
-        without modification.
+        A tracklet becomes a track and each of its frames a box, recorded in
+        the store like any other flight's: the boxes under their own source,
+        in the pixel space of the extracted frames (labels made on the raw
+        video are undistorted first); one track per tracklet; and the
+        positions by the Geo-Reference step itself, which places every box
+        of the camera.
+
+        Up to 9.0 the import projected the boxes itself and wrote the
+        positions only to ``georeferenced.txt`` and ``tracks.csv``. Nothing
+        reads those since 6.0, so imported tracklets had no position: they
+        could not be added to the map and counted for no analysis. The boxes
+        were stored as TRex gave them - on the raw video - where every reader
+        expects the extracted frame.
         """
-        self._apply_render_selection(config, log_fn)
-        import glob as _glob
-        import cv2
-        import numpy as np
-        from pathlib import Path
-        from trimesh import Trimesh
-        from alfspy.core.rendering import Camera, Resolution
-        from alfspy.render.render import read_gltf, process_render_data
-        from bambi.util.projection_util import label_to_world_coordinates
+        from .core import detection_store, poses as poses_core, trex_tracklets
 
         camera = config.get("tracking_camera", "T")
         camera_suffix = "t" if camera == "T" else "w"
@@ -4686,73 +5193,11 @@ class BambiProcessor(SurveyAnalyticsMixin):
         already_undistorted = config.get("trex_already_undistorted", False)
         npz_dir = config.get("trex_npz_dir", "")
         target_folder = config["target_folder"]
-        dem_path = config["dem_path"]
 
-        # ---- Step 1: read .npz tracklets ----------------------------------------
+        # ---- Step 1: read the tracklets ---------------------------------
         if log_fn:
             log_fn(f"Reading TRex tracklets from: {npz_dir}")
-
-        npz_files = sorted(_glob.glob(os.path.join(npz_dir, "*.npz")))
-        if not npz_files:
-            raise FileNotFoundError(f"No .npz files found in: {npz_dir}")
-
-        detections = []
-        raw_size = None
-
-        for npz_path in npz_files:
-            data = np.load(npz_path, allow_pickle=True)
-
-            if "video_size" in data and raw_size is None:
-                vs = data["video_size"]
-                raw_size = (int(vs[0]), int(vs[1]))
-
-            if "id" in data and len(data["id"]):
-                track_id = int(np.asarray(data["id"]).ravel()[0])
-            else:
-                stem = Path(npz_path).stem
-                track_id = int(stem.split("id")[-1]) if "id" in stem else len(detections)
-
-            frames = np.asarray(data["frame"]).astype(int)
-            conf = np.nan_to_num(np.asarray(data["detection_p"], dtype=float), nan=0.0)
-            cls = np.nan_to_num(np.asarray(data["detection_class"], dtype=float), nan=0.0).astype(int)
-
-            pose_keys = []
-            for key in data.keys():
-                if key.startswith("poseX"):
-                    suffix = key[len("poseX"):]
-                    if suffix.isdigit() and f"poseY{suffix}" in data:
-                        pose_keys.append(int(suffix))
-            pose_keys = sorted(pose_keys)
-
-            if not pose_keys:
-                if log_fn:
-                    log_fn(f"  WARNING: {Path(npz_path).name} has no pose points, skipped")
-                continue
-
-            pose_x = np.stack([np.asarray(data[f"poseX{i}"], dtype=float) for i in pose_keys], axis=1)
-            pose_y = np.stack([np.asarray(data[f"poseY{i}"], dtype=float) for i in pose_keys], axis=1)
-
-            kept = 0
-            for i in range(len(frames)):
-                xs = pose_x[i]
-                ys = pose_y[i]
-                mask = np.isfinite(xs) & np.isfinite(ys)
-                if not mask.any():
-                    continue
-                xs, ys = xs[mask], ys[mask]
-                detections.append({
-                    "frame": int(frames[i]),
-                    "track_id": track_id,
-                    "x1": float(xs.min()), "y1": float(ys.min()),
-                    "x2": float(xs.max()), "y2": float(ys.max()),
-                    "confidence": float(conf[i]) if i < len(conf) else 1.0,
-                    "class_id": int(cls[i]) if i < len(cls) else 0,
-                })
-                kept += 1
-            if log_fn:
-                log_fn(f"  {Path(npz_path).name}: track {track_id}, {kept} detections")
-
-        detections.sort(key=lambda d: (d["frame"], d["track_id"]))
+        detections, raw_size = trex_tracklets.read_tracklets(npz_dir, log_fn)
         if log_fn:
             log_fn(f"Total: {len(detections)} detections, raw video size: {raw_size}")
 
@@ -4760,7 +5205,6 @@ class BambiProcessor(SurveyAnalyticsMixin):
         # the index into the poses. That only holds when the extraction kept
         # the duplicated (frozen) frames - dropping them moves every later
         # frame up, so each box would land on a later pose (core.poses).
-        from .core import poses as poses_core
         if camera_suffix == "t":
             if poses_core.flag_setting(target_folder, "t") is False:
                 if log_fn:
@@ -4780,77 +5224,24 @@ class BambiProcessor(SurveyAnalyticsMixin):
             if log_fn and n_all != len(detections):
                 log_fn(f"Left out {n_all - len(detections)} TRex box(es) on "
                        "duplicated (frozen thermal) frames")
+        if not detections:
+            raise RuntimeError(
+                "The TRex tracklets hold no box to import - no pose point on "
+                "any frame that was extracted.")
 
         if progress_fn:
             progress_fn(10)
 
-        # ---- Step 2: write detections.txt ----------------------------------------
-        det_folder = os.path.join(target_folder, f"detections_{camera_suffix}")
-        os.makedirs(det_folder, exist_ok=True)
-        det_file = os.path.join(det_folder, "detections.txt")
-        with open(det_file, "w", encoding="utf-8") as f:
-            f.write("# frame x1 y1 x2 y2 confidence class_id\n")
-            for d in detections:
-                f.write(f"{d['frame']} {d['x1']:.2f} {d['y1']:.2f} {d['x2']:.2f} {d['y2']:.2f} "
-                        f"{d['confidence']:.4f} {d['class_id']}\n")
-        if log_fn:
-            log_fn(f"Wrote detections.txt ({len(detections)} rows)")
-
-        # Mirror into the 6.0 store under this producer's own source, so a later
-        # detector run cannot silently discard the imported tracklets.
-        from .core import detection_store
-
-        detection_store.record_detections(
-            target_folder, camera_suffix,
-            [{"frame": d["frame"],
-              "x1": round(d["x1"], 2), "y1": round(d["y1"], 2),
-              "x2": round(d["x2"], 2), "y2": round(d["y2"], 2),
-              "confidence": round(d["confidence"], 4),
-              "source_class": str(d["class_id"])} for d in detections],
-            kind=detection_store.TREX, log_fn=log_fn)
-
-        # ---- Step 3: build undistorter (if labels are in raw pixel space) ---------
-        # The TRex detections live in raw video pixel space, while the poses/cameras
-        # were built for the *extracted* frames.  BAMBI's frame extraction either keeps
-        # the full aspect ratio (preserve_aspect_ratio=True, e.g. 5120x2700) or forces a
-        # square frame (min(w,h)).  We must map detections into that exact pixel space and
-        # project with that exact resolution, otherwise the geo-referenced boxes are
-        # offset/compressed relative to the GeoTIFFs and alfs.
-        undistorter = None
-        input_resolution = None
-
-        # Determine the extracted-frame resolution that the poses correspond to.
-        # Prefer an actual extracted frame; fall back to the mask (same dimensions as
-        # the extracted frames); finally fall back to the preserve_aspect_ratio config.
-        frames_folder = os.path.join(target_folder, f"frames_{camera_suffix}")
-        extraction_size = None  # (width, height)
-        if os.path.isdir(frames_folder):
-            for fn in sorted(os.listdir(frames_folder)):
-                if fn.lower().endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff")):
-                    probe = cv2.imread(os.path.join(frames_folder, fn))
-                    if probe is not None:
-                        extraction_size = (probe.shape[1], probe.shape[0])
-                        break
-        if extraction_size is None:
-            mask_candidates = []
-            try:
-                with open(os.path.join(target_folder, f"poses_{camera_suffix}.json"), "r", encoding="utf-8") as f:
-                    mask_candidates.append(json.load(f).get("mask"))
-            except Exception:  # nosec B110
-                pass
-            mask_candidates += [f"mask_{'T' if camera == 'T' else 'W'}.png", "mask.png"]
-            for mc in mask_candidates:
-                if not mc:
-                    continue
-                mpath = mc if os.path.isabs(mc) else os.path.join(target_folder, mc)
-                if os.path.isfile(mpath):
-                    mimg = cv2.imread(mpath, cv2.IMREAD_UNCHANGED)
-                    if mimg is not None:
-                        extraction_size = (mimg.shape[1], mimg.shape[0])
-                        break
+        # ---- Step 2: into the pixel space of the extracted frames --------
+        # TRex boxes made on the raw video are in another pixel space than
+        # the frames the poses were built for: the extraction undistorts,
+        # and crops square unless the aspect ratio is preserved.
+        extraction_size = self._extracted_frame_size(
+            target_folder, camera_suffix)
         if extraction_size is not None and log_fn:
             log_fn(f"Extracted-frame resolution: {extraction_size[0]}x{extraction_size[1]}")
 
+        undistorter = None
         if not already_undistorted:
             if raw_size is None or raw_size == (0, 0):
                 raise ValueError(
@@ -4858,288 +5249,439 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     "Ensure the .npz files contain a 'video_size' field, or enable "
                     "'Labels already in undistorted frame space'."
                 )
-
-            calib_data = None
-            if camera == "T":
-                calib_data = config.get("thermal_calibration_data") or config.get("thermal_photo_calibration_data")
-                calib_path = config.get("thermal_calibration_path") or config.get("thermal_photo_calibration_path", "")
-            else:
-                calib_data = config.get("rgb_calibration_data") or config.get("rgb_photo_calibration_data")
-                calib_path = config.get("rgb_calibration_path") or config.get("rgb_photo_calibration_path", "")
-
-            if calib_data is None:
-                if not calib_path or not os.path.isfile(calib_path):
-                    raise ValueError(
-                        f"No {camera_name} calibration provided.  "
-                        "Select a preset or specify a calibration file path in the Input tab."
-                    )
-                with open(calib_path, "r", encoding="utf-8") as f:
-                    calib_data = json.load(f)
-
-            mtx = np.asarray(calib_data["mtx"], dtype=float)
-            dist = np.asarray(calib_data["dist"], dtype=float)
-            w, h = raw_size
-
-            # Undistortion target size = extracted-frame size, replicating BAMBI's
-            # CalibratedVideoFrameAccessor.prepare_undistort (alpha=0.5, centred principal
-            # point, square FOV forced only when the frame is square).
-            if extraction_size is not None:
-                new_size = extraction_size
-            elif config.get("preserve_aspect_ratio", False):
-                new_size = (w, h)
-            else:
-                wh = min(w, h)
-                new_size = (wh, wh)
-
-            ncm, _ = cv2.getOptimalNewCameraMatrix(mtx, dist, (w, h), 0.5, new_size,
-                                                   centerPrincipalPoint=True)
-            if new_size[0] == new_size[1]:
-                fxy = max(ncm[0, 0], ncm[1, 1])
-                ncm[0, 0] = ncm[1, 1] = fxy
-
-            class _Undistorter:
-                def __init__(self, _mtx, _dist, _ncm, _new_size):
-                    self._mtx = _mtx
-                    self._dist = _dist
-                    self._ncm = _ncm
-                    self.new_size = _new_size
-
-                def points(self, pts_xy):
-                    pts = np.asarray(pts_xy, dtype=np.float32).reshape(-1, 1, 2)
-                    out = cv2.undistortPoints(pts, self._mtx, self._dist, P=self._ncm)
-                    return out.reshape(-1, 2)
-
-            undistorter = _Undistorter(mtx, dist, ncm, new_size)
-            input_resolution = Resolution(new_size[0], new_size[1])
+            calibration = self._calibration_for(config, camera, camera_name)
+            frame_size = trex_tracklets.frame_size_for(
+                raw_size, extraction_size,
+                config.get("preserve_aspect_ratio", False))
+            undistorter = trex_tracklets.Undistorter(
+                calibration["mtx"], calibration["dist"], raw_size, frame_size)
             if log_fn:
-                log_fn(f"Undistorter ready: {raw_size} → {new_size}")
+                log_fn(f"Undistorter ready: {raw_size} → {frame_size}")
         else:
-            # Labels already in extracted-frame space: project with that resolution directly.
-            if extraction_size is not None:
-                input_resolution = Resolution(extraction_size[0], extraction_size[1])
-            if input_resolution is None:
+            frame_size = extraction_size
+            if frame_size is None:
                 raise ValueError(
                     "Could not determine the extracted-frame resolution from frames or mask.  "
                     "Ensure frame extraction has been completed (frames_{suffix}/ or mask present)."
                 )
             if log_fn:
-                log_fn(f"Input resolution from extracted frames: {input_resolution.width}x{input_resolution.height}")
+                log_fn(f"Input resolution from extracted frames: {frame_size[0]}x{frame_size[1]}")
+        in_frames = trex_tracklets.to_frames(detections, undistorter)
 
         if progress_fn:
             progress_fn(20)
 
-        # ---- Step 4: write pixel-space tracks ------------------------------------
-        tracks_pixel_folder = os.path.join(target_folder, f"tracks_pixel_{camera_suffix}")
-        os.makedirs(tracks_pixel_folder, exist_ok=True)
-        pixel_tracks_file = os.path.join(tracks_pixel_folder, "tracks_pixel.csv")
-        with open(pixel_tracks_file, "w", encoding="utf-8") as f:
-            for d in detections:
-                f.write(f"{d['frame']:08d},{d['track_id']},{d['x1']:.6f},{d['y1']:.6f},"
-                        f"{d['x2']:.6f},{d['y2']:.6f},{d['confidence']:.6f},{d['class_id']},0\n")
-        if log_fn:
-            log_fn(f"Wrote pixel-space tracks: {pixel_tracks_file}")
+        # ---- Step 3: boxes and tracks into the store ----------------------
+        # Under this producer's own source, so a later detector run cannot
+        # silently discard the imported tracklets.
+        detection_store.record_detections(
+            target_folder, camera_suffix,
+            [{"frame": d["frame"],
+              "x1": round(d["x1"], 2), "y1": round(d["y1"], 2),
+              "x2": round(d["x2"], 2), "y2": round(d["y2"], 2),
+              "confidence": round(d["confidence"], 4),
+              "source_class": str(d["class_id"])} for d in in_frames],
+            kind=detection_store.TREX, log_fn=log_fn)
+        detection_ids = self._record_trex_tracks(
+            target_folder, camera_suffix, in_frames, log_fn)
+        _record_stage(config, "detection", camera_suffix,
+                      row_count=len(in_frames), log_fn=log_fn)
 
-        # Always write tracks_pixel_undistorted.csv (extracted-frame pixel space).
-        # When an undistorter is active the raw tracks_pixel.csv above is in raw
-        # video space; here we map to the undistorted frame space that matches the
-        # extracted frames. When the labels are already in extracted-frame space
-        # (undistorter is None) the boxes are used verbatim, so downstream tools
-        # (e.g. the Video Creator) can always rely on this file for overlays.
-        pixel_und_file = os.path.join(tracks_pixel_folder, "tracks_pixel_undistorted.csv")
-        with open(pixel_und_file, "w", encoding="utf-8") as f:
-            for d in detections:
-                if undistorter is not None:
-                    corners = np.array(
-                        [[d["x1"], d["y1"]], [d["x2"], d["y1"]],
-                         [d["x2"], d["y2"]], [d["x1"], d["y2"]]], dtype=np.float32
-                    )
-                    und = undistorter.points(corners)
-                    x1, y1 = float(und[:, 0].min()), float(und[:, 1].min())
-                    x2, y2 = float(und[:, 0].max()), float(und[:, 1].max())
-                else:
-                    x1, y1, x2, y2 = d["x1"], d["y1"], d["x2"], d["y2"]
-                f.write(f"{d['frame']:08d},{d['track_id']},"
-                        f"{x1:.6f},{y1:.6f},{x2:.6f},{y2:.6f},"
-                        f"{d['confidence']:.6f},{d['class_id']},0\n")
-        if log_fn:
-            log_fn(f"Wrote undistorted pixel-space tracks: {pixel_und_file}")
-
-        # ---- Step 5: load DEM + poses -------------------------------------------
-        if log_fn:
-            log_fn("Loading DEM and poses...")
-
-        dem_json_path = dem_path.replace(".gltf", ".json").replace(".glb", ".json")
-        with open(dem_json_path, "r", encoding="utf-8") as f:
-            dem_meta = json.load(f)
-
-        x_off = float(dem_meta["origin"][0])
-        y_off = float(dem_meta["origin"][1])
-        z_off = float(dem_meta["origin"][2])
-
-        if abs(x_off) <= 180 and abs(y_off) <= 90:
-            raise RuntimeError(
-                "DEM metadata 'origin' appears to be in WGS84 geographic coordinates "
-                f"(origin=[{x_off:.5f}, {y_off:.5f}, {z_off:.3f}]) rather than projected UTM metres.\n\n"
-                "Delete the existing DEM .glb/.json files, set the correct EPSG, and re-run 'Load/Generate DEM'."
-            )
-
-        poses_file = os.path.join(target_folder, f"poses_{camera_suffix}.json")
-        with open(poses_file, "r", encoding="utf-8") as f:
-            poses = json.load(f)
-
-        n_frames = len(poses["images"])
-        if log_fn:
-            log_fn(f"DEM origin: ({x_off:.2f}, {y_off:.2f}, {z_off:.2f})  poses: {n_frames} frames")
+        self._write_trex_text_outputs(
+            config, camera_suffix, detections, in_frames, log_fn)
 
         if progress_fn:
             progress_fn(30)
 
-        # ---- Step 6: geo-reference -----------------------------------------------
-        georef_folder = os.path.join(target_folder, f"georeferenced_{camera_suffix}")
-        tracks_folder = os.path.join(target_folder, f"tracks_{camera_suffix}")
-        os.makedirs(georef_folder, exist_ok=True)
-        os.makedirs(tracks_folder, exist_ok=True)
-        georef_file = os.path.join(georef_folder, "georeferenced.txt")
-        tracks_file = os.path.join(tracks_folder, "tracks.csv")
+        # ---- Step 4: positions ---------------------------------------------
+        # By the step that places every other box - one projection, one
+        # record of what could not be placed and why.
+        def placing(percent):
+            if progress_fn:
+                progress_fn(30 + int(percent * 0.65))
 
-        mesh_data = None
-        texture_data = None
-        tri_mesh = None
+        self.run_georeference(
+            dict(config, georeference_camera=camera,
+                 input_resolution_width=frame_size[0],
+                 input_resolution_height=frame_size[1]),
+            placing, log_fn, cancel_check)
 
-        try:
-            mesh_data, texture_data = read_gltf(dem_path)
-            tri_mesh = Trimesh(vertices=mesh_data.vertices, faces=mesh_data.indices)
-            mesh_data, texture_data = process_render_data(mesh_data, texture_data)
+        # Last: the tracklets are the tracks of these boxes whatever their
+        # positions, so placing them does not leave the tracking out of date.
+        _record_stage(config, "tracking", camera_suffix,
+                      row_count=len({d["track_id"] for d in in_frames}),
+                      log_fn=log_fn)
 
-            camera_cache: Dict[int, Camera] = {}
-            n_ok = 0
-            n_fail = 0
-            total = len(detections)
-
-            with open(georef_file, "w", encoding="utf-8") as gf, \
-                    open(tracks_file, "w", encoding="utf-8") as tf:
-                gf.write("# idx frame min_x min_y min_z max_x max_y max_z confidence class_id\n")
-
-                for idx, d in enumerate(detections):
-                    if cancel_check and cancel_check():
-                        if log_fn:
-                            log_fn("TRex import cancelled")
-                        raise CancelledException("TRex import cancelled")
-
-                    frame_idx = d["frame"]
-                    if frame_idx >= n_frames:
-                        gf.write(f"{idx} {frame_idx} -1 -1 -1 -1 -1 -1 "
-                                 f"{d['confidence']:.4f} {d['class_id']}\n")
-                        n_fail += 1
-                        continue
-
-                    corners = np.array(
-                        [[d["x1"], d["y1"]], [d["x2"], d["y1"]],
-                         [d["x2"], d["y2"]], [d["x1"], d["y2"]]], dtype=np.float32
-                    )
-                    if undistorter is not None:
-                        corners = undistorter.points(corners)
-
-                    if frame_idx not in camera_cache:
-                        correction = self.get_correction_for_frame(frame_idx, config)
-                        trans = correction["translation"]
-                        rot = correction["rotation"]
-                        img_data = poses["images"][frame_idx]
-                        aspect = input_resolution.width / input_resolution.height
-                        from .core.camera_pose import build_camera
-                        camera_cache[frame_idx] = build_camera(
-                            img_data, trans, rot, aspect_ratio=aspect)
-
-                    cam = camera_cache[frame_idx]
-                    poly = corners.reshape(-1).tolist()
-
-                    try:
-                        world = label_to_world_coordinates(poly, input_resolution, tri_mesh, cam)
-                    except Exception:
-                        world = None
-
-                    if world is None or len(world) == 0:
-                        gf.write(f"{idx} {frame_idx} -1 -1 -1 -1 -1 -1 "
-                                 f"{d['confidence']:.4f} {d['class_id']}\n")
-                        n_fail += 1
-                        continue
-
-                    xx = world[:, 0] + x_off
-                    yy = world[:, 1] + y_off
-                    zz = world[:, 2] + z_off
-                    min_x, max_x = float(xx.min()), float(xx.max())
-                    min_y, max_y = float(yy.min()), float(yy.max())
-                    min_z, max_z = float(zz.min()), float(zz.max())
-
-                    gf.write(f"{idx} {frame_idx} {min_x:.6f} {min_y:.6f} {min_z:.6f} "
-                             f"{max_x:.6f} {max_y:.6f} {max_z:.6f} "
-                             f"{d['confidence']:.4f} {d['class_id']}\n")
-                    tf.write(f"{frame_idx:08d},{d['track_id']},"
-                             f"{min_x:.6f},{min_y:.6f},{min_z:.6f},"
-                             f"{max_x:.6f},{max_y:.6f},{max_z:.6f},"
-                             f"{d['confidence']:.6f},{d['class_id']},0\n")
-                    n_ok += 1
-
-                    if progress_fn and idx % 100 == 0:
-                        progress_fn(30 + int((idx / total) * 65))
-
-        finally:
-            if mesh_data is not None:
-                del mesh_data
-            if texture_data is not None:
-                del texture_data
-            if tri_mesh is not None:
-                del tri_mesh
-
-        if log_fn:
-            log_fn(f"Geo-referenced {n_ok} detections ({n_fail} could not be projected).")
-            log_fn(f"  → {georef_file}")
-            log_fn(f"  → {tracks_file}")
-
-        # A tracklet *is* a track, so record the membership as its own run.
-        # Without this the store would hold TRex detections with nothing
-        # grouping them, and the track layers and analytics would silently fall
-        # back to the text files.
-        self._record_trex_tracks(
-            target_folder, camera_suffix, detections, log_fn)
-
-        _record_stage(config, "detection", camera_suffix,
-                      row_count=len(detections), log_fn=log_fn)
-        _record_stage(config, "tracking", camera_suffix, log_fn=log_fn)
+        self._write_trex_geo_tracks(
+            config, camera_suffix, in_frames, detection_ids, log_fn)
 
         if progress_fn:
             progress_fn(100)
 
+    def run_custom_import(self, config: Dict[str, Any], progress_fn=None,
+                          log_fn=None, cancel_check=None):
+        """Import detections - or whole tracks - made by another tool,
+        read by the user's own importer (core.custom_models, kind
+        "importer"): what the TRex import does for TRex, for any format.
+
+        The boxes are recorded under a source of their own, in the pixel
+        space of the extracted frames (boxes given on the raw video are
+        undistorted first); with track ids on them, the tracks as a run of
+        their own, which becomes the flight's active one; and the positions
+        by the Geo-Reference step itself.
+        """
+        from .core import (custom_models, detection_store,
+                           poses as poses_core, track_store, trex_tracklets)
+
+        camera = config.get("tracking_camera", "T")
+        camera_suffix = "t" if camera == "T" else "w"
+        camera_name = "Thermal" if camera == "T" else "RGB"
+        target_folder = config["target_folder"]
+        source = (config.get("custom_import_source") or "").strip()
+        spec = (config.get("custom_implementations") or {}).get("importer")
+        if not spec or not (spec.get("path") or "").strip():
+            raise ValueError(
+                "No importer is chosen. Select the .py file with your "
+                "importer under Configuration - Tracking - Custom import.")
+        if source and not os.path.exists(source):
+            raise FileNotFoundError(
+                f"The file or folder to import does not exist: {source}")
+
+        images = poses_core.load_images(target_folder, camera_suffix)
+        if not images:
+            raise RuntimeError(
+                f"No {camera_name} frames have been extracted. Run "
+                "'Extract Frames' for this camera first - imported boxes "
+                "are placed with the frames' poses.")
+        frames_folder = os.path.join(target_folder, f"frames_{camera_suffix}")
+        pose_of = self._pose_lookup(config, target_folder, images)
+        frames = [custom_models.Frame(
+            index=i,
+            path=os.path.join(frames_folder, img.get("imagefile") or ""),
+            camera=_modality_name(camera_suffix),
+            timestamp=img.get("timestamp", "") or "",
+            duplicated=bool(img.get("duplicated")),
+            pose=pose_of(i))
+            for i, img in enumerate(images)]
+
+        # ---- Step 1: the user's code reads what the other tool wrote ----
+        def reading(fraction):
+            if progress_fn:
+                progress_fn(int(15 * fraction))
+
+        importer = custom_models.open_implementation(
+            dict(spec, source=custom_models.SOURCE), custom_models.IMPORTER,
+            self._custom_context(config, custom_models.IMPORTER,
+                                 camera_suffix, log_fn, progress=reading))
+        try:
+            if log_fn:
+                origin = f" from: {source}" if source else ""
+                log_fn(f"Importing with {importer.label}{origin}")
+            found = importer.import_rows(source, frames)
+        finally:
+            importer.close()
+        rows = found["rows"]
+        if log_fn:
+            log_fn(f"Read {len(rows)} box(es)")
+            if found["left_out"]:
+                log_fn(f"Left out {found['left_out']} box(es) on frames "
+                       f"beyond the {len(frames)} that were extracted")
+            if found["empty"]:
+                log_fn(f"Left out {found['empty']} box(es) without area")
+        frozen = poses_core.flagged(target_folder, camera_suffix)
+        if frozen:
+            n_all = len(rows)
+            rows = [row for row in rows if row["frame"] not in frozen]
+            if log_fn and n_all != len(rows):
+                log_fn(f"Left out {n_all - len(rows)} box(es) on "
+                       "duplicated (frozen thermal) frames")
+        if not rows:
+            raise RuntimeError(
+                "The importer returned no box to import - none at all, or "
+                "none on a frame that was extracted.")
+        if cancel_check and cancel_check():
+            raise CancelledException("Import cancelled")
+        if progress_fn:
+            progress_fn(15)
+
+        # ---- Step 2: into the pixel space of the extracted frames --------
+        extraction_size = self._extracted_frame_size(
+            target_folder, camera_suffix)
+        if importer.import_space == custom_models.IMPORT_RAW:
+            raw_size = found["raw_size"]
+            if raw_size is None:
+                raise ValueError(
+                    f"{importer.label} gives its boxes on the raw video "
+                    "(space 'raw') but did not say how large that is. "
+                    "Return {'detections': rows, 'raw_size': (width, "
+                    "height)} from run().")
+            calibration = self._calibration_for(config, camera, camera_name)
+            frame_size = trex_tracklets.frame_size_for(
+                raw_size, extraction_size,
+                config.get("preserve_aspect_ratio", False))
+            undistorter = trex_tracklets.Undistorter(
+                calibration["mtx"], calibration["dist"], raw_size, frame_size)
+            if log_fn:
+                log_fn(f"Undistorting the boxes: {raw_size} -> {frame_size}")
+            rows = trex_tracklets.to_frames(rows, undistorter)
+        else:
+            frame_size = extraction_size
+            if frame_size is None:
+                raise ValueError(
+                    "Could not determine the extracted-frame resolution "
+                    "from frames or mask. Ensure frame extraction has been "
+                    "completed.")
+        if progress_fn:
+            progress_fn(20)
+
+        # ---- Step 3: boxes and tracks into the store ----------------------
+        self._map_imported_classes(
+            target_folder, importer.label, {row["class"] for row in rows},
+            log_fn)
+        detection_store.record_detections(
+            target_folder, camera_suffix,
+            [{"frame": row["frame"],
+              "x1": round(row["x1"], 2), "y1": round(row["y1"], 2),
+              "x2": round(row["x2"], 2), "y2": round(row["y2"], 2),
+              "confidence": round(row["confidence"], 4),
+              "source_class": row["class"]} for row in rows],
+            kind=detection_store.IMPORT, model=importer.label, log_fn=log_fn)
+        _record_stage(config, "detection", camera_suffix,
+                      row_count=len(rows), log_fn=log_fn)
+
+        ids = detection_store.detection_ids(
+            target_folder, camera_suffix, detection_store.IMPORT)
+        if len(ids) != len(rows):
+            raise RuntimeError(
+                f"The store holds {len(ids)} imported detection(s), the "
+                f"import produced {len(rows)} - the tracks cannot be "
+                "recorded.")
+        members = [{"track_id": row["track_id"], "detection_id": detection_id}
+                   for row, detection_id in zip(rows, ids)
+                   if row["track_id"] is not None]
+        if members:
+            track_store.record_tracks(
+                target_folder, camera_suffix, members,
+                kind=detection_store.IMPORT, tracker=importer.label,
+                log_fn=log_fn)
+        elif log_fn:
+            log_fn("The boxes carry no track ids: only detections were "
+                   "imported. Run 'Track Animals' to track them.")
+        if progress_fn:
+            progress_fn(30)
+
+        # ---- Step 4: positions ---------------------------------------------
+        def placing(percent):
+            if progress_fn:
+                progress_fn(30 + int(percent * 0.7))
+
+        self.run_georeference(
+            dict(config, georeference_camera=camera,
+                 input_resolution_width=frame_size[0],
+                 input_resolution_height=frame_size[1]),
+            placing, log_fn, cancel_check)
+
+        if members:
+            # Last, as for TRex: the imported tracks are the tracks of
+            # these boxes whatever their positions.
+            _record_stage(config, "tracking", camera_suffix,
+                          row_count=len({m["track_id"] for m in members}),
+                          log_fn=log_fn)
+        if progress_fn:
+            progress_fn(100)
+
+    @staticmethod
+    def _map_imported_classes(target_folder: str, model: str, names,
+                              log_fn=None) -> None:
+        """Connect an importer's class names to the project's species
+        where a species has that very name (whatever its case) and the
+        class is not mapped yet - "roe deer" need not be mapped by hand.
+        Anything else stays ``animal`` until it is mapped in the class
+        mapping."""
+        from .core import detection_store, store
+
+        project = store.open_store(
+            store.project_path(target_folder), store.PROJECT)
+        try:
+            with store.transaction(project):
+                source_id = detection_store.ensure_source(
+                    project, detection_store.IMPORT, model)
+                species = {str(row["name"]).strip().lower():
+                           int(row["species_id"]) for row in project.execute(
+                               "SELECT species_id, name FROM species")}
+                mapped = {str(row["source_class"]) for row in project.execute(
+                    "SELECT source_class FROM class_mapping "
+                    "WHERE source_id = ?", (source_id,))}
+                added = []
+                for name in sorted(names):
+                    key = str(name).strip().lower()
+                    if name in mapped or key not in species:
+                        continue
+                    project.execute(
+                        "INSERT INTO class_mapping (source_id, source_class, "
+                        "species_id) VALUES (?, ?, ?)",
+                        (source_id, str(name), species[key]))
+                    added.append(str(name))
+        finally:
+            project.close()
+        if added and log_fn:
+            names = ", ".join(added)
+            log_fn(f"Classes that are species of the project by name: {names}")
+
+    @staticmethod
+    def _extracted_frame_size(target_folder: str, camera_suffix: str):
+        """``(width, height)`` of the camera's extracted frames: read off a
+        frame, else off the undistortion mask (it has the frames' size);
+        ``None`` when neither is there."""
+        from .core import poses as poses_core
+
+        frames_folder = os.path.join(target_folder, f"frames_{camera_suffix}")
+        if os.path.isdir(frames_folder):
+            for name in sorted(os.listdir(frames_folder)):
+                if name.lower().endswith(
+                        (".jpg", ".jpeg", ".png", ".tif", ".tiff")):
+                    size = poses_core.image_size(
+                        os.path.join(frames_folder, name))
+                    if size is not None:
+                        return size
+
+        candidates = []
+        try:
+            with open(os.path.join(target_folder,
+                                   f"poses_{camera_suffix}.json"), "r",
+                      encoding="utf-8") as f:
+                candidates.append(json.load(f).get("mask"))
+        except (OSError, ValueError):
+            pass   # no poses file, or not one that names a mask
+        candidates += [f"mask_{camera_suffix.upper()}.png", "mask.png"]
+        for name in candidates:
+            if not name:
+                continue
+            path = name if os.path.isabs(name) else os.path.join(
+                target_folder, name)
+            size = poses_core.image_size(path)
+            if size is not None:
+                return size
+        return None
+
+    @staticmethod
+    def _calibration_for(config: Dict[str, Any], camera: str,
+                         camera_name: str) -> dict:
+        """The calibration of *camera*: the preset's data, else the file."""
+        if camera == "T":
+            data = config.get("thermal_calibration_data") or config.get("thermal_photo_calibration_data")
+            path = config.get("thermal_calibration_path") or config.get("thermal_photo_calibration_path", "")
+        else:
+            data = config.get("rgb_calibration_data") or config.get("rgb_photo_calibration_data")
+            path = config.get("rgb_calibration_path") or config.get("rgb_photo_calibration_path", "")
+        if data is not None:
+            return data
+        if not path or not os.path.isfile(path):
+            raise ValueError(
+                f"No {camera_name} calibration provided.  "
+                "Select a preset or specify a calibration file path in the Input tab."
+            )
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
     @staticmethod
     def _record_trex_tracks(target_folder: str, camera_suffix: str,
-                            detections: List[dict], log_fn=None) -> None:
+                            detections: List[dict], log_fn=None) -> List[int]:
         """Group imported TRex detections into a ``kind='trex'`` track run.
 
         The tracklet id travels on each detection, so membership is read
-        straight off the import - nothing is matched back by coordinates. The
-        store rows were written in the same order, which is how each detection
-        finds its id.
+        straight off the import - nothing is matched back by coordinates.
+        The rows were written to the store in this order, under the TRex
+        source: its ids, in the order they were handed out, are these
+        detections'. (Every detection of the camera used to be counted here,
+        so beside a detector run or hand labels no track was recorded.)
+
+        Returns the detection ids, in the order of *detections*.
         """
-        from .core import store, track_store
+        from .core import detection_store, track_store
 
-        if not detections or not os.path.isfile(
-                store.project_path(target_folder)):
-            return
-
-        stored = track_store.load_detections(target_folder, camera_suffix)
-        if len(stored) != len(detections):
-            if log_fn:
-                log_fn("Warning: could not record TRex tracks - the store holds "
-                       f"{len(stored)} detection(s), the import produced "
-                       f"{len(detections)}.")
-            return
+        if not detections:
+            return []
+        ids = detection_store.detection_ids(
+            target_folder, camera_suffix, detection_store.TREX)
+        if len(ids) != len(detections):
+            raise RuntimeError(
+                f"The store holds {len(ids)} TRex detection(s), the import "
+                f"produced {len(detections)} - the tracks cannot be recorded.")
 
         track_store.record_tracks(
             target_folder, camera_suffix,
-            [{"track_id": source["track_id"],
-              "detection_id": row["detection_id"]}
-             for source, row in zip(detections, stored)],
+            [{"track_id": source["track_id"], "detection_id": detection_id}
+             for source, detection_id in zip(detections, ids)],
             kind="trex", tracker="TRex tracklet import", log_fn=log_fn)
+        return ids
+
+    @staticmethod
+    def _write_trex_text_outputs(config: Dict[str, Any], camera_suffix: str,
+                                 as_given: List[dict], in_frames: List[dict],
+                                 log_fn=None) -> None:
+        """The import's legacy text files (while that switch is on).
+
+        ``detections.txt`` and ``tracks_pixel_undistorted.csv`` are in the
+        pixel space of the extracted frames, like the store;
+        ``tracks_pixel.csv`` keeps the boxes as TRex gave them.
+        """
+        if not config.get("write_legacy_text_outputs", True):
+            return
+        target_folder = config["target_folder"]
+
+        det_folder = os.path.join(target_folder, f"detections_{camera_suffix}")
+        os.makedirs(det_folder, exist_ok=True)
+        with open(os.path.join(det_folder, "detections.txt"), "w",
+                  encoding="utf-8") as f:
+            f.write("# frame x1 y1 x2 y2 confidence class_id\n")
+            for d in in_frames:
+                f.write(f"{d['frame']} {d['x1']:.2f} {d['y1']:.2f} {d['x2']:.2f} {d['y2']:.2f} "
+                        f"{d['confidence']:.4f} {d['class_id']}\n")
+
+        pixel_folder = os.path.join(
+            target_folder, f"tracks_pixel_{camera_suffix}")
+        os.makedirs(pixel_folder, exist_ok=True)
+        for name, rows in (("tracks_pixel.csv", as_given),
+                           ("tracks_pixel_undistorted.csv", in_frames)):
+            with open(os.path.join(pixel_folder, name), "w",
+                      encoding="utf-8") as f:
+                for d in rows:
+                    f.write(f"{d['frame']:08d},{d['track_id']},{d['x1']:.6f},{d['y1']:.6f},"
+                            f"{d['x2']:.6f},{d['y2']:.6f},{d['confidence']:.6f},{d['class_id']},0\n")
+        if log_fn:
+            log_fn(f"Wrote detections.txt and the pixel-space tracks "
+                   f"({len(in_frames)} rows)")
+
+    @staticmethod
+    def _write_trex_geo_tracks(config: Dict[str, Any], camera_suffix: str,
+                               detections: List[dict],
+                               detection_ids: List[int], log_fn=None) -> None:
+        """The legacy ``tracks.csv`` - the tracklets' boxes on the ground -
+        from what the store now holds (while that switch is on)."""
+        if not config.get("write_legacy_text_outputs", True):
+            return
+        from .core import track_store
+
+        target_folder = config["target_folder"]
+        placed = {row["detection_id"]: row for row in
+                  track_store.load_georeferenced(target_folder, camera_suffix)}
+        tracks_folder = os.path.join(target_folder, f"tracks_{camera_suffix}")
+        os.makedirs(tracks_folder, exist_ok=True)
+        written = 0
+        with open(os.path.join(tracks_folder, "tracks.csv"), "w",
+                  encoding="utf-8") as f:
+            for d, detection_id in zip(detections, detection_ids):
+                row = placed.get(detection_id)
+                if row is None:
+                    continue
+                f.write(f"{d['frame']:08d},{d['track_id']},"
+                        f"{row['gx1']:.6f},{row['gy1']:.6f},{row['gz1']:.6f},"
+                        f"{row['gx2']:.6f},{row['gy2']:.6f},{row['gz2']:.6f},"
+                        f"{d['confidence']:.6f},{d['class_id']},0\n")
+                written += 1
+        if log_fn:
+            log_fn(f"Wrote tracks.csv ({written} rows)")
 
     def run_calculate_fov(self, config: Dict[str, Any], progress_fn=None, log_fn=None, cancel_check=None):
         """Calculate and save Field of View (FoV) polygons for each frame.
@@ -5188,6 +5730,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         dem_json_path = dem_path.replace(".gltf", ".json").replace(".glb", ".json")
         with open(dem_json_path, 'r') as f:
             dem_json = json.load(f)
+        self._say_if_the_mesh_is_shifted(dem_json, log_fn)
 
         x_offset = dem_json["origin"][0]
         y_offset = dem_json["origin"][1]
@@ -5197,6 +5740,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         poses_file = os.path.join(target_folder, f"poses_{camera_suffix}.json")
         with open(poses_file, 'r') as f:
             poses = json.load(f)
+        self._say_if_headings_are_true_north(poses, config, log_fn)
 
         # Get input resolution from first extracted frame
         input_resolution = None
@@ -5528,10 +6072,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
                                       progress_fn, log_fn, cancel_check)
         elif tracker_id == "builtin":
             # Use existing built-in tracking implementation
-            self._run_builtin_tracking(config, progress_fn, log_fn)
+            self._run_builtin_tracking(config, progress_fn, log_fn,
+                                       cancel_check)
         else:
             # Use advanced tracker (BoxMOT or GeoRef)
-            self._run_advanced_tracking(config, tracker_manager, progress_fn, log_fn)
+            self._run_advanced_tracking(config, tracker_manager, progress_fn,
+                                        log_fn, cancel_check)
 
         # Ensure a pixel-space tracks file exists regardless of backend, so
         # downstream tools (e.g. the Video Creator) have a consistent
@@ -5715,13 +6261,13 @@ class BambiProcessor(SurveyAnalyticsMixin):
                       row_count=n_tracks, log_fn=log_fn)
         if log_fn:
             left = len(detections) - len(assignment)
-            log_fn(f"Tracking complete: {n_tracks} tracks, "
-                   f"{len(assignment)} detections"
-                   + (f" ({left} left untracked)" if left else "")
-                   + (f", {n_filled} gap frame(s) interpolated"
+            untracked = f" ({left} left untracked)" if left else ""
+            filled = (f", {n_filled} gap frame(s) interpolated"
                       if n_filled else "")
-                   + ("" if tracker.interpolate else
-                      " - no interpolation: not applicable to this tracker"))
+            no_gaps = ("" if tracker.interpolate else
+                       " - no interpolation: not applicable to this tracker")
+            log_fn(f"Tracking complete: {n_tracks} tracks, "
+                   f"{len(assignment)} detections{untracked}{filled}{no_gaps}")
 
     def _write_pixel_tracks(self, config: Dict[str, Any], camera_suffix: str,
                             log_fn=None):
@@ -5772,19 +6318,16 @@ class BambiProcessor(SurveyAnalyticsMixin):
             log_fn(f"Wrote pixel-space tracks: {pixel_file} ({len(rows)} rows)")
         return pixel_file
 
-    def _run_builtin_tracking(self, config: Dict[str, Any], progress_fn=None, log_fn=None):
-        """Run the built-in Hungarian IoU tracker.
-
-        This is the original tracking implementation.
-        """
+    def _run_builtin_tracking(self, config: Dict[str, Any], progress_fn=None,
+                              log_fn=None, cancel_check=None):
+        """Run the built-in tracker (core.builtin_tracker) on the
+        geo-referenced boxes of the selected camera."""
         from collections import defaultdict
         from dataclasses import dataclass
-        from enum import Enum
         from typing import List, Tuple
 
-        from scipy.optimize import linear_sum_assignment
+        from .core import builtin_tracker
 
-        # Import tracking classes from bambi or define locally
         @dataclass
         class Detection:
             source_id: int
@@ -5799,51 +6342,29 @@ class BambiProcessor(SurveyAnalyticsMixin):
             cls: int
             interpolated: int = 0
 
-        @dataclass
-        class Track:
-            tid: int
-            cls: int
-            x1: float
-            y1: float
-            z1: float
-            x2: float
-            y2: float
-            z2: float
-            last_frame: int
-            age: int = 0
-            hits: int = 0
-
-        class TrackerMode(Enum):
-            GREEDY = 1
-            HUNGARIAN = 2
-            CENTER = 3
-            HUNGARIAN_CENTER = 4
-
-        def iou(a, b) -> float:
-            ax1, ay1, ax2, ay2 = a
-            bx1, by1, bx2, by2 = b
-            ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-            ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-            iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
-            inter = iw * ih
-            if inter <= 0.0:
-                return 0.0
-            a_area = max(0.0, (ax2 - ax1)) * max(0.0, (ay2 - ay1))
-            b_area = max(0.0, (bx2 - bx1)) * max(0.0, (by2 - by1))
-            denom = a_area + b_area - inter
-            return inter / denom if denom > 0 else 0.0
-
         target_folder = config["target_folder"]
+
+        # Get parameters. The mode and the centre distance used to be read
+        # and then ignored: the tracker matched by overlap with the Hungarian
+        # assignment whatever was selected.
         iou_threshold = config.get("iou_threshold", 0.3)
         max_age = config.get("max_age", -1)
-        tracker_mode_str = config.get("tracker_mode", "HUNGARIAN")
+        tracker_mode = builtin_tracker.normalise_mode(
+            config.get("tracker_mode", builtin_tracker.DEFAULT_MODE))
+        max_center_distance = float(config.get("max_center_distance", 2.0))
         class_aware = config.get("class_aware", True)
         interpolate = config.get("interpolate", True)
         camera = config.get("tracking_camera", "T")
         camera_suffix = "t" if camera == "T" else "w"
 
         if log_fn:
-            log_fn(f"Running built-in tracking with mode: {tracker_mode_str}")
+            rules = []
+            if tracker_mode in builtin_tracker.OVERLAP_MODES:
+                rules.append(f"overlap of at least {iou_threshold:g}")
+            if tracker_mode in builtin_tracker.CENTER_MODES:
+                rules.append(f"centres within {max_center_distance:g} m")
+            log_fn(f"Running built-in tracking with mode: {tracker_mode} "
+                   f"({', then '.join(rules)})")
 
         frames: Dict[int, List[Detection]] = defaultdict(list)
 
@@ -5856,8 +6377,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         self._require_store(target_folder, _store.GEOREFERENCED,
                             camera_suffix, "Geo-Reference Detections")
-        stored_geo = track_store.load_georeferenced(target_folder, camera_suffix)
-        if not stored_geo:
+        stored_geo = track_store.load_georeferenced(
+            target_folder, camera_suffix, for_tracking=True)
+        if not stored_geo and not _only_labelled_boxes(
+                target_folder, camera_suffix, log_fn):
             raise RuntimeError(
                 "No geo-referenced detections in the store. Run "
                 "'Geo-Reference Detections' again, then tracking.")
@@ -5874,95 +6397,32 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         if log_fn:
             log_fn(f"Loaded {sum(len(v) for v in frames.values())} detections in {len(frames)} frames")
+        if frames:
+            _note_labelled_boxes(target_folder, camera_suffix, log_fn)
 
         if progress_fn:
             progress_fn(20)
 
-        # Run tracking
-        all_frames = sorted(frames.keys())
-        active_tracks: List[Track] = []
-        next_tid = 1
-        results: List[Tuple[int, int, Detection]] = []
+        # Run tracking. Abort is asked for before every frame - and nothing
+        # has been written yet, so an aborted run leaves the previous tracks.
+        try:
+            track_ids = builtin_tracker.track(
+                {frame: [(d.x1, d.y1, d.x2, d.y2) for d in dets]
+                 for frame, dets in frames.items()},
+                {frame: [d.cls for d in dets]
+                 for frame, dets in frames.items()},
+                mode=tracker_mode, iou_threshold=iou_threshold,
+                max_center_distance=max_center_distance, max_age=max_age,
+                class_aware=class_aware, cancel_check=cancel_check,
+                progress=(None if progress_fn is None else
+                          lambda share: progress_fn(20 + int(share * 65))))
+        except builtin_tracker.Cancelled as exc:
+            raise CancelledException(str(exc)) from exc
 
-        for fidx, f in enumerate(all_frames):
-            dets = frames[f]
-
-            # Simple Hungarian matching on IoU
-            nD, nT = len(dets), len(active_tracks)
-            matches = []
-            unmatched_dets = list(range(nD))
-            unmatched_trks = list(range(nT))
-
-            if nD > 0 and nT > 0:
-                import numpy as np
-                IoU = np.zeros((nD, nT), dtype=np.float32)
-
-                for di, d in enumerate(dets):
-                    for ti, t in enumerate(active_tracks):
-                        if class_aware and t.cls is not None and d.cls != t.cls:
-                            continue
-                        IoU[di, ti] = iou(
-                            (d.x1, d.y1, d.x2, d.y2),
-                            (t.x1, t.y1, t.x2, t.y2)
-                        )
-
-                # Hungarian assignment
-                cost = 1.0 - IoU
-                LARGE = 1e6
-                cost[IoU < iou_threshold] = LARGE
-
-                row_ind, col_ind = linear_sum_assignment(cost)
-
-                det_used = set()
-                trk_used = set()
-
-                for di, ti in zip(row_ind, col_ind):
-                    if IoU[di, ti] >= iou_threshold and cost[di, ti] < LARGE:
-                        matches.append((di, ti))
-                        det_used.add(di)
-                        trk_used.add(ti)
-
-                unmatched_dets = [i for i in range(nD) if i not in det_used]
-                unmatched_trks = [i for i in range(nT) if i not in trk_used]
-
-            # Update matched tracks
-            for di, ti in matches:
-                d = dets[di]
-                t = active_tracks[ti]
-                t.x1, t.y1, t.z1 = d.x1, d.y1, d.z1
-                t.x2, t.y2, t.z2 = d.x2, d.y2, d.z2
-                t.last_frame = f
-                t.hits += 1
-                t.age = 0
-                results.append((f, t.tid, d))
-
-            # Create new tracks for unmatched detections
-            for di in unmatched_dets:
-                d = dets[di]
-                t = Track(
-                    tid=next_tid,
-                    cls=d.cls if class_aware else None,
-                    x1=d.x1, y1=d.y1, z1=d.z1,
-                    x2=d.x2, y2=d.y2, z2=d.z2,
-                    last_frame=f,
-                    age=0, hits=1
-                )
-                active_tracks.append(t)
-                results.append((f, t.tid, d))
-                next_tid += 1
-
-            # Age unmatched tracks
-            survivors = []
-            for ti in range(len(active_tracks)):
-                if ti in unmatched_trks:
-                    active_tracks[ti].age += 1
-                if max_age < 0 or active_tracks[ti].age <= max_age:
-                    survivors.append(active_tracks[ti])
-            active_tracks = survivors
-
-            if progress_fn and fidx % 50 == 0:
-                progress = 20 + int((fidx / len(all_frames)) * 60)
-                progress_fn(min(progress, 85))
+        results: List[Tuple[int, int, Detection]] = [
+            (frame, track_ids[frame][index], d)
+            for frame in sorted(frames)
+            for index, d in enumerate(frames[frame])]
 
         # Sort results
         results.sort(key=lambda r: (r[0], r[1]))
@@ -5973,6 +6433,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 log_fn("Interpolating missing frames...")
             results = self._interpolate_tracks(results, Detection)
 
+        if cancel_check and cancel_check():
+            raise CancelledException("Tracking cancelled")
         if progress_fn:
             progress_fn(90)
 
@@ -5991,14 +6453,17 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         # Record the run in the store. Membership comes straight from the
         # tracker's own output - the detection_id travelled through as
-        # ``source_id`` - so nothing is matched back by coordinates.
+        # ``source_id`` - so nothing is matched back by coordinates. A box
+        # that was interpolated across a gap is no detection: it has no id
+        # (-1), and recording it as a member gave every track one member
+        # that refers to nothing.
         track_store.record_tracks(
             target_folder, camera_suffix,
             [{"track_id": tid, "detection_id": d.source_id,
               "interpolated": int(getattr(d, "interpolated", 0))}
              for _frame, tid, d in results
-             if getattr(d, "source_id", None) is not None],
-            kind="builtin", tracker=tracker_mode_str, log_fn=log_fn)
+             if _is_detection_id(getattr(d, "source_id", None))],
+            kind="builtin", tracker=tracker_mode, log_fn=log_fn)
         orphans = track_store.track_orphans(target_folder, camera_suffix)
         if orphans and log_fn:
             log_fn(f"Warning: {len(orphans)} track member(s) reference a "
@@ -6016,7 +6481,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
         if progress_fn:
             progress_fn(100)
 
-    def _run_advanced_tracking(self, config: Dict[str, Any], tracker_manager, progress_fn=None, log_fn=None):
+    def _run_advanced_tracking(self, config: Dict[str, Any], tracker_manager,
+                               progress_fn=None, log_fn=None,
+                               cancel_check=None):
         """Run advanced tracking with BoxMOT or GeoRef backends in pixel space.
 
         This method:
@@ -6122,8 +6589,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         self._require_store(target_folder, _store.DETECTIONS, camera_suffix,
                             "Detect Animals")
-        stored_dets = track_store.load_detections(target_folder, camera_suffix)
-        if not stored_dets:
+        stored_dets = track_store.load_detections(
+            target_folder, camera_suffix, for_tracking=True)
+        if not stored_dets and not _only_labelled_boxes(
+                target_folder, camera_suffix, log_fn):
             raise RuntimeError(
                 "No detections in the store. Run 'Detect Animals' first.")
 
@@ -6139,6 +6608,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
         if log_fn:
             log_fn(
                 f"Loaded {sum(len(v) for v in frames_pixel.values())} pixel detections in {len(frames_pixel)} frames")
+        if frames_pixel:
+            _note_labelled_boxes(target_folder, camera_suffix, log_fn)
 
         # Check if this is a geo-referenced tracker that needs geodets
         is_geo_tracker = backend in [TrackerBackend.GEOREF_NATIVE, TrackerBackend.GEOREF_HYBRID]
@@ -6147,8 +6618,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
         if is_geo_tracker:
             # GeoNative/GeoHybrid also want the world coordinates. Same source
             # as everything else, so the ids line up with frames_pixel.
-            for row in track_store.load_georeferenced(target_folder,
-                                                      camera_suffix):
+            for row in track_store.load_georeferenced(
+                    target_folder, camera_suffix, for_tracking=True):
                 frames_geo[row["frame"]].append({
                     'source_id': row["detection_id"],
                     'frame': row["frame"],
@@ -6171,11 +6642,39 @@ class BambiProcessor(SurveyAnalyticsMixin):
         # Run tracking frame by frame
         all_frames = sorted(frames_pixel.keys())
         if not all_frames:
-            raise RuntimeError("No detections found to track")
+            # Every box is hand-labelled (checked above): record that the
+            # tracker has no tracks, so its earlier run - of boxes that are
+            # gone - stops being the one that is read.
+            tracks_folder = os.path.join(
+                target_folder, f"tracks_{camera_suffix}")
+            os.makedirs(tracks_folder, exist_ok=True)
+            with open(os.path.join(tracks_folder, "tracks_pixel.csv"), "w",
+                      encoding="utf-8") as f:
+                f.write("# frame,track_id,x1,y1,x2,y2,conf,cls,interpolated\n")
+            stale_csv = os.path.join(tracks_folder, "tracks.csv")
+            if os.path.isfile(stale_csv):
+                open(stale_csv, "w", encoding="utf-8").close()
+            track_store.record_tracks(
+                target_folder, camera_suffix, [],
+                kind="boxmot", tracker=tracker_id, log_fn=log_fn)
+            _record_stage(config, "tracking", camera_suffix, row_count=0,
+                          log_fn=log_fn)
+            if log_fn:
+                log_fn("Tracking complete: no tracker tracks; the "
+                       "hand-labelled tracks stay as they are")
+            if progress_fn:
+                progress_fn(100)
+            return
 
         pixel_tracks = []  # List of PixelTrack
 
         for fidx, frame_num in enumerate(all_frames):
+            # Abort used not to reach the trackers at all: the run went on
+            # to the end, was written, and only then reported as cancelled.
+            # Nothing is written before this loop is through.
+            if cancel_check and cancel_check():
+                raise CancelledException("Tracking cancelled")
+
             # Load the frame image
             frame_path = frame_to_path.get(frame_num)
             img = None
@@ -6315,6 +6814,12 @@ class BambiProcessor(SurveyAnalyticsMixin):
 
         self.run_georeference_tracks(config, progress_fn, log_fn, start_progress=75)
 
+        # Without this the step was never on record, so what depends on the
+        # tracks was not marked out of date when this tracker ran again -
+        # and the tracks themselves never when detection did.
+        _record_stage(config, "tracking", camera_suffix,
+                      row_count=len(unique_tracks), log_fn=log_fn)
+
         if progress_fn:
             progress_fn(100)
 
@@ -6430,6 +6935,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         dem_json_path = dem_path.replace(".gltf", ".json").replace(".glb", ".json")
         with open(dem_json_path, 'r') as f:
             dem_json = json.load(f)
+        self._say_if_the_mesh_is_shifted(dem_json, log_fn)
 
         x_offset = dem_json["origin"][0]
         y_offset = dem_json["origin"][1]
@@ -6439,6 +6945,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         poses_file = os.path.join(target_folder, f"poses_{camera_suffix}.json")
         with open(poses_file, 'r') as f:
             poses = json.load(f)
+        self._say_if_headings_are_true_north(poses, config, log_fn)
 
         # Get input resolution from first extracted frame
         input_resolution = None
@@ -6839,8 +7346,23 @@ class BambiProcessor(SurveyAnalyticsMixin):
             global_camera, global_bounds, global_res,
             tx, ty, tw, th, Vector3, Camera)
 
-    def _run_alfs_sampling(
-            self, config, all_images, dem_path, mask_path,
+    def _run_alfs_sampling(self, *args, **kwargs):
+        """Sampling-mode alfs, on a render context that is given back
+        however the step ends - finished, cancelled or failed. It used to be
+        released on the way out of a run that got to its end only, so every
+        run that did not left its context, and all that was on it, behind
+        for as long as QGIS ran."""
+        from .core.render_context import make_render_context
+        from .core.render_resources import release_context
+
+        ctx = make_render_context()
+        try:
+            return self._run_alfs_sampling_on(ctx, *args, **kwargs)
+        finally:
+            release_context(ctx)
+
+    def _run_alfs_sampling_on(
+            self, ctx, config, all_images, dem_path, mask_path,
             alfs_folder, ground_resolution,
             coord_offset_x, coord_offset_y, target_epsg,
             crop_to_content, create_overviews, max_tile_size,
@@ -6866,7 +7388,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
             read_gltf, process_render_data
         )
         from .core.camera_pose import shot_pose
-        from .core.render_context import make_render_context
+        from .core.ortho_tiling import ShotReach
+        from .core.render_resources import release_renderer
         from .core import render_size
 
         if log_fn:
@@ -6875,8 +7398,6 @@ class BambiProcessor(SurveyAnalyticsMixin):
         mesh_data, texture_data = read_gltf(dem_path)
         mesh_data, texture_data = process_render_data(mesh_data, texture_data)
         mesh_aabb = get_aabb(mesh_data.vertices)
-
-        ctx = make_render_context()
 
         mask = None
         if mask_path and os.path.exists(mask_path):
@@ -7024,6 +7545,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     tw = min(max_tile_size, width_pixels - tx)
                     tiles.append((row, col, tx, ty, tw, th))
 
+            reach = ShotReach(shots, ground_z=float(mesh_aabb.p_min.z))
             for tile_i, (row, col, tx, ty, tw, th) in enumerate(tiles):
                 tile_geo_bounds = (
                     min_x + tx * pixel_size_x,
@@ -7032,13 +7554,17 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     max_y - ty * pixel_size_y,
                 )
 
+                # A tile none of the sample's frames can see stays empty:
+                # it is not rendered.
+                tile_shots = reach.for_tile(tile_geo_bounds, log_fn)
+                if not tile_shots:
+                    continue
+
                 tile_camera = self._create_tile_camera(
                     global_camera, global_bounds, global_resolution,
                     tx, ty, tw, th, Vector3, Camera
                 )
                 tile_res = Resolution(tw, th)
-
-                tile_shots = self._filter_shots_for_tile(shots, tile_geo_bounds, log_fn)
 
                 renderer = Renderer(tile_res, ctx, tile_camera, mesh_data, texture_data)
 
@@ -7048,7 +7574,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
                         auto_contrast=True, alpha_threshold=0.5
                     )
                 finally:
-                    renderer.release()
+                    # all of it: the renderer's own release leaves the
+                    # framebuffer's textures, one set per sample
+                    release_renderer(renderer, log_fn)
 
                 if crop_to_content:
                     tile_img, tile_geo_bounds = self._crop_to_content(tile_img, tile_geo_bounds)
@@ -7089,22 +7617,11 @@ class BambiProcessor(SurveyAnalyticsMixin):
             for shot in shots:
                 try:
                     shot.release()
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.detail("A frame's image could not be released")
 
             if progress_fn:
                 progress_fn(10 + int(((sample_i + 1) / total) * 85))
-
-        try:
-            ctx.release()
-        except Exception:  # nosec B110
-            pass
-
-    def _filter_shots_for_tile(self, shots, tile_geo_bounds, log_fn=None, fov_default=50.0):
-        """Cull shots to those overlapping a tile (core.ortho_tiling)."""
-        from .core.ortho_tiling import filter_shots_for_tile
-        return filter_shots_for_tile(
-            shots, tile_geo_bounds, log_fn=log_fn, fov_default=fov_default)
 
     def _run_alfs_alfspy(
             self, config, images, poses, dem_path, mask_path,
@@ -7128,7 +7645,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
             release_all
         )
         from .core.camera_pose import shot_pose
+        from .core.ortho_tiling import ShotReach
         from .core.render_context import make_render_context
+        from .core.render_resources import release_renderer
 
         if log_fn:
             log_fn("Loading DEM mesh...")
@@ -7315,6 +7834,13 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 old.tex_data = None
                 old._tex_gen_input = None
 
+        # Which frames can see which tile, worked out once. The mosaic
+        # spans the whole DEM: away from the flight no frame sees a tile, and
+        # such a tile is not rendered. It used to get every frame of the
+        # flight - read, uploaded, rendered - to come out empty.
+        reach = ShotReach(shots, ground_z=float(mesh_aabb.p_min.z))
+        unseen = 0
+
         try:
             for i, (row, col, tx, ty, tw, th) in enumerate(tiles):
                 if cancel_check and cancel_check():
@@ -7328,17 +7854,22 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     max_y - ty * pixel_size_y,
                 )
 
+                # Only upload GPU textures for shots whose footprint overlaps
+                # this tile - reduces peak VRAM from ~2.7 GB (all shots) to the
+                # few shots that actually cover the tile (~2-6 typically).
+                tile_shots = reach.for_tile(tile_geo_bounds, log_fn)
+                if not tile_shots:
+                    unseen += 1
+                    if progress_fn:
+                        progress_fn(20 + int(((i + 1) / len(tiles)) * 70))
+                    continue
+
                 tile_camera = self._create_tile_camera(
                     global_camera, global_bounds, global_resolution,
                     tx, ty, tw, th, Vector3, Camera
                 )
 
                 tile_res = Resolution(tw, th)
-
-                # Only upload GPU textures for shots whose footprint overlaps
-                # this tile - reduces peak VRAM from ~2.7 GB (all shots) to the
-                # few shots that actually cover the tile (~2-6 typically).
-                tile_shots = self._filter_shots_for_tile(shots, tile_geo_bounds, log_fn)
 
                 renderer = Renderer(tile_res, ctx, tile_camera, mesh_data, texture_data)
 
@@ -7351,7 +7882,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
                         auto_contrast=True, alpha_threshold=0.5
                     )
                 finally:
-                    renderer.release()
+                    # all of it: the renderer's own release leaves the
+                    # framebuffer's textures - 24 bytes a pixel, per tile
+                    release_renderer(renderer, log_fn)
 
                 if crop_to_content:
                     tile_img, tile_geo_bounds = self._crop_to_content(tile_img, tile_geo_bounds)
@@ -7373,6 +7906,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
                         log_fn(f"Skipping empty tile ({row}, {col})")
                     del tile_img
                     _reclaim_cpu(tile_shots)
+                    if progress_fn:
+                        progress_fn(20 + int(((i + 1) / len(tiles)) * 70))
                     continue
 
                 tile_path = os.path.join(output_dir, f"tile_{row:02d}_{col:02d}.tif")
@@ -7390,6 +7925,10 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 # released before the next Renderer (FBO + mesh re-upload) is
                 # allocated, and trim the bounded CPU cache so RAM stays capped.
                 _reclaim_cpu(tile_shots)
+
+            if unseen and log_fn:
+                log_fn(f"{unseen} of {len(tiles)} tile(s) lie where no frame "
+                       "sees the ground: not rendered")
         finally:
             release_all(ctx, shots)
 
@@ -7846,8 +8385,9 @@ class BambiProcessor(SurveyAnalyticsMixin):
         :param cancel_check: Callable returning True if the run was cancelled
         """
         try:
-            import rasterio
-            from rasterio.merge import merge as rio_merge
+            # only asked for here, so that a missing rasterio is said at once
+            import rasterio  # noqa: F401
+            from rasterio.merge import merge as rio_merge  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 f"rasterio is required for orthomosaic generation.\n"
@@ -8022,6 +8562,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
             from alfspy.core.util.geo import get_aabb
             from alfspy.render.render import read_gltf, process_render_data, release_all
             from .core.render_context import make_render_context
+            from .core.render_resources import release_renderer, release_shot
             from trimesh import Trimesh
         except ImportError as exc:
             raise ImportError(
@@ -8268,11 +8809,18 @@ class BambiProcessor(SurveyAnalyticsMixin):
                     from alfspy.core.rendering import RenderResultMode
                     tile_res = Resolution(out_w, out_h)
                     renderer = Renderer(tile_res, ctx, orthographic_camera, mesh_data, texture_data)
-                    proj_results = list(renderer.project_shots_iter(
-                        shot, RenderResultMode.ShotOnly,
-                        release_shots=True, mask=mask_texture
-                    ))
-                    renderer.release()
+                    try:
+                        proj_results = list(renderer.project_shots_iter(
+                            shot, RenderResultMode.ShotOnly,
+                            release_shots=True, mask=mask_texture
+                        ))
+                    finally:
+                        # One renderer per frame: released in full, and
+                        # also when the frame fails. Its own release leaves
+                        # the framebuffer's textures, which added up to the
+                        # whole card over a flight.
+                        release_renderer(renderer)
+                        release_shot(shot)
 
                     if proj_results:
                         rendered = np.array(proj_results[0])  # copy: GPU buffer is read-only
@@ -8377,8 +8925,8 @@ class BambiProcessor(SurveyAnalyticsMixin):
                 try:
                     from rasterio.crs import CRS as RasterioCRS
                     profile['crs'] = RasterioCRS.from_epsg(crs_epsg)
-                except Exception:  # nosec B110
-                    pass  # Will save without CRS
+                except Exception:
+                    quiet.problem(f"EPSG:{crs_epsg} could not be set as the GeoTIFF's CRS: it is written without one")
 
             with rasterio.open(output_path, 'w', **profile) as dst:
                 dst.write(data)
@@ -8518,6 +9066,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         dem_json_path = dem_path.replace(".gltf", ".json").replace(".glb", ".json")
         with open(dem_json_path, 'r') as f:
             dem_json = json.load(f)
+        self._say_if_the_mesh_is_shifted(dem_json, log_fn)
 
         x_offset = dem_json["origin"][0]
         y_offset = dem_json["origin"][1]
@@ -8527,6 +9076,7 @@ class BambiProcessor(SurveyAnalyticsMixin):
         poses_file = os.path.join(target_folder, f"poses_{camera_suffix}.json")
         with open(poses_file, 'r') as f:
             poses = json.load(f)
+        self._say_if_headings_are_true_north(poses, config, log_fn)
 
         # Get input resolution from first extracted frame
         input_resolution = None

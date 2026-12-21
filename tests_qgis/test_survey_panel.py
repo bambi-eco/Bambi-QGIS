@@ -207,3 +207,264 @@ def test_adding_the_survey_orthomosaic_needs_it_generated(dock, monkeypatch):
                         lambda *a, **k: warned.append(a[2]))
     dock.add_survey_orthomosaic_to_qgis()
     assert any("Generate Survey Orthomosaic" in text for text in warned)
+
+
+# ---------------------------------------------------------------------------
+# What the survey counts: one setting for every tool
+# ---------------------------------------------------------------------------
+
+def test_the_survey_counts_animals_by_default(dock, two_flights):
+    assert dock.survey_panel.source() == "tracks"
+    assert dock.survey_panel.source_combo.currentText() == "Animals (tracks)"
+    config = dock.get_config()
+    assert (config["census_source"], config["density_source"],
+            config["ds_source"]) == ("tracks", "tracks", "tracks")
+    assert dock._survey_config()["source"] == "tracks"
+
+
+def test_one_selector_decides_for_every_tool(dock, two_flights):
+    """The census used to count animals while the heat map and distance
+    sampling counted boxes, each with a selector of its own."""
+    panel = dock.survey_panel
+    panel.source_combo.setCurrentIndex(panel.source_combo.findData("detections"))
+
+    config = dock.get_config()
+    assert (config["census_source"], config["density_source"],
+            config["ds_source"]) == ("detections",) * 3
+    assert dock._survey_config()["source"] == "detections"
+
+
+def test_the_separate_selectors_are_gone(dock):
+    for name in ("census_source_combo", "density_source_combo",
+                 "ds_source_combo"):
+        assert not hasattr(dock, name), name
+
+
+def test_what_is_counted_is_saved_with_the_project(dock, two_flights):
+    panel = dock.survey_panel
+    panel.source_combo.setCurrentIndex(panel.source_combo.findData("detections"))
+    dock.save_config_to_project()
+
+    panel.reset()
+    assert panel.source() == "tracks"
+
+    panel.load(QgsProject.instance())
+    assert panel.source() == "detections"
+
+
+def test_a_project_saved_before_the_setting_counts_animals(dock, two_flights):
+    from bambi_wildlife_detection.bambi_survey_panel import ENTRY_SOURCE
+    from bambi_wildlife_detection.gui_utils import PLUGIN_SCOPE
+
+    dock.save_config_to_project()
+    QgsProject.instance().removeEntry(PLUGIN_SCOPE, ENTRY_SOURCE)
+    dock.survey_panel.load(QgsProject.instance())
+    assert dock.survey_panel.source() == "tracks"
+
+
+# ---------------------------------------------------------------------------
+# ... and what each tool therefore needs
+# ---------------------------------------------------------------------------
+
+def _count_boxes(dock):
+    panel = dock.survey_panel
+    panel.source_combo.setCurrentIndex(panel.source_combo.findData("detections"))
+
+
+def _warnings(quiet):
+    return " ".join(str(argument) for call in quiet["warn"]
+                    for argument in call)
+
+
+def test_the_population_estimate_asks_for_the_distances_it_reads(
+        dock, quiet, two_flights):
+    dock.run_population_estimation()
+    assert "Calculate Track Perpendicular" in _warnings(quiet)
+
+    quiet["warn"].clear()
+    _count_boxes(dock)
+    dock.run_population_estimation()
+    text = _warnings(quiet)
+    assert "'Calculate Perpendicular'" in text
+    assert "Track Perpendicular" not in text
+
+
+def test_a_flight_without_animals_needs_no_distances(
+        dock, quiet, two_flights):
+    """It has none and can have none - and counts with zero animals. The
+    step pools such a flight; the check before it used to refuse it."""
+    from bambi_wildlife_detection.core import detection_store
+
+    a, _b = two_flights
+    detection_store.record_detections(a, "t", [])
+    dock.run_population_estimation()
+    text = _warnings(quiet)
+    assert "transect definitions" in text          # still needed
+    assert "perpendicular" not in text.lower()
+
+
+def test_habitat_use_asks_for_what_the_survey_counts(dock, quiet,
+                                                     two_flights):
+    dock.run_habitat_summary()
+    assert "Track Animals" in _warnings(quiet)
+
+    quiet["warn"].clear()
+    _count_boxes(dock)
+    dock.run_habitat_summary()
+    text = _warnings(quiet)
+    assert "Geo-Reference Detections" in text
+    assert "Track Animals" not in text
+
+
+# ---------------------------------------------------------------------------
+# One survey, one folder
+# ---------------------------------------------------------------------------
+
+def _write_a_result(folder):
+    os.makedirs(os.path.join(folder, "analytics_t"), exist_ok=True)
+    with open(os.path.join(folder, "analytics_t",
+                           "census_summary_tracks.csv"), "w") as handle:
+        handle.write("species,count\n")
+
+
+def _save_project(tmp_path, name="projects"):
+    home = str(tmp_path / name)
+    os.makedirs(home, exist_ok=True)
+    assert QgsProject.instance().write(os.path.join(home, "survey.qgz"))
+    return home
+
+
+def test_saving_the_project_does_not_move_a_survey_with_results(
+        dock, two_flights, tmp_path):
+    """Until the QGIS project is saved the default is next to the first
+    flight; saved, it is next to the project. The results written before
+    stayed behind and the tools went on in an empty folder."""
+    panel = dock.survey_panel
+    before = panel.folder()
+    assert before == os.path.join(str(tmp_path / "meadow"), "bambi_survey")
+    _write_a_result(before)
+
+    _save_project(tmp_path)
+
+    assert panel.folder() == before
+    assert panel.folder_edit.text() == before
+    stored, _ok = QgsProject.instance().readEntry(
+        "BambiWildlifeDetection", "Survey/Folder", "")
+    assert stored == before
+    assert "Survey folder kept" in dock.log_text.toPlainText()
+
+
+def test_a_result_written_just_before_saving_is_enough(dock, two_flights,
+                                                       tmp_path):
+    """The folder is empty when a tool asks for it and full when it has
+    finished - nothing asks again before the project is saved."""
+    panel = dock.survey_panel
+    before = dock.current_survey().folder      # what a tool is given
+    _write_a_result(before)
+
+    _save_project(tmp_path)
+
+    assert dock.current_survey().folder == before
+
+
+def test_a_survey_without_results_follows_the_project(dock, two_flights,
+                                                      tmp_path):
+    panel = dock.survey_panel
+    assert panel.folder().startswith(str(tmp_path / "meadow"))
+
+    home = _save_project(tmp_path)
+
+    assert panel.folder() == os.path.join(home, "bambi_survey")
+    assert panel.folder_edit.text() == ""
+
+
+def test_ticking_another_flight_first_does_not_move_the_survey(
+        dock, two_flights, tmp_path):
+    panel = dock.survey_panel
+    before = panel.folder()
+    _write_a_result(before)
+
+    panel._tick_all(True)
+    panel.flights_list.item(0).setCheckState(0)      # only "Forest" is left
+
+    assert [f["name"] for f in panel.selected_flights()] == ["Forest"]
+    assert panel.folder() == before
+
+
+def test_saving_the_project_elsewhere_keeps_the_survey_folder(
+        dock, two_flights, tmp_path):
+    panel = dock.survey_panel
+    first_home = _save_project(tmp_path, "first")
+    survey_folder = panel.folder()
+    assert survey_folder == os.path.join(first_home, "bambi_survey")
+    _write_a_result(survey_folder)
+
+    _save_project(tmp_path, "second")
+
+    assert panel.folder() == survey_folder
+
+
+def test_emptying_the_field_goes_back_to_the_default(dock, two_flights,
+                                                     tmp_path):
+    """The folder was kept for the user, not against them."""
+    panel = dock.survey_panel
+    before = panel.folder()
+    _write_a_result(before)
+    home = _save_project(tmp_path)
+    assert panel.folder() == before
+
+    panel.folder_edit.setText("")
+    panel._on_folder_edited()
+
+    assert panel.folder() == os.path.join(home, "bambi_survey")
+    assert panel.folder_edit.text() == ""
+
+
+def test_a_new_project_does_not_inherit_the_kept_folder(dock, two_flights,
+                                                        tmp_path):
+    panel = dock.survey_panel
+    _write_a_result(panel.folder())
+
+    QgsProject.instance().clear()
+
+    assert panel.folder() == ""
+    assert panel.folder_edit.text() == ""
+
+
+# ---------------------------------------------------------------------------
+# Only what both cameras saw
+# ---------------------------------------------------------------------------
+
+def test_every_track_counts_by_default(dock, two_flights):
+    assert dock.survey_panel.confirmed() is False
+    assert dock._survey_config()["confirmed"] is False
+
+
+def test_the_filter_reaches_every_tool(dock, two_flights):
+    dock.survey_panel.confirmed_check.setChecked(True)
+
+    assert dock._survey_config()["confirmed"] is True
+
+
+def test_the_filter_is_saved_with_the_project(dock, two_flights):
+    panel = dock.survey_panel
+    panel.confirmed_check.setChecked(True)
+    dock.save_config_to_project()
+
+    panel.reset()
+    assert panel.confirmed() is False
+
+    panel.load(QgsProject.instance())
+    assert panel.confirmed() is True
+
+
+def test_a_project_saved_before_the_filter_counts_every_track(
+        dock, two_flights):
+    from bambi_wildlife_detection.bambi_survey_panel import ENTRY_CONFIRMED
+    from bambi_wildlife_detection.gui_utils import PLUGIN_SCOPE
+
+    dock.survey_panel.confirmed_check.setChecked(True)
+    dock.save_config_to_project()
+    QgsProject.instance().removeEntry(PLUGIN_SCOPE, ENTRY_CONFIRMED)
+    dock.survey_panel.load(QgsProject.instance())
+    assert dock.survey_panel.confirmed() is False

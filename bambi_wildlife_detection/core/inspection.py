@@ -18,6 +18,19 @@ QGIS-specific pieces are injected by the caller:
 import os
 import json
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from . import quiet
+
+
+def _map_north(meta: dict) -> str:
+    """How a pose's heading relates to the map, for the inspector."""
+    from . import grid_north
+
+    if grid_north.KEY not in (meta or {}):
+        return "heading used as a bearing on the map (extracted up to 9.0)"
+    angle = grid_north.of_pose(meta)
+    side = "east" if angle >= 0 else "west"
+    return (f"{abs(angle):.2f} deg {side} of true north - taken from the "
+            "heading")
 
 
 def _noop_log(message: str, level: str = "info") -> None:
@@ -34,7 +47,7 @@ def load_pixel_detections(target_folder: str, modality: str) -> List[dict]:
     The inspector used to parse ``detections.txt`` and then identify the
     clicked box by matching its confidence and class to four decimal places.
     The store carries the detection_id the layer was built from, so nothing
-    has to be matched back (§1.2a).
+    has to be matched back.
     """
     from . import store, track_store
 
@@ -48,6 +61,55 @@ def load_pixel_detections(target_folder: str, modality: str) -> List[dict]:
         "confidence": row["confidence"] if row["confidence"] is not None else 1.0,
         "class_id": row["species_id"],
     } for row in track_store.load_detections(target_folder, modality)]
+
+
+#: How far a stored confidence may be from the one on a map feature and
+#: still be the same number (layers round to four decimals).
+_SAME_CONFIDENCE = 0.0015
+
+
+def clicked_detections(candidates: List[dict], detection_id=None,
+                       confidence: Optional[float] = None,
+                       class_id: Optional[int] = None) -> List[dict]:
+    """Which of a frame's detections a clicked map feature stands for.
+
+    **By its id** - the ``det_id`` the layer was built with is the store's
+    ``detection_id``. The inspector used to go by class and confidence
+    instead: two boxes of a frame with the same class and (to three
+    decimals) the same confidence were both "the clicked one", the track
+    shown - and offered for deletion - was that of whichever came first,
+    and a box whose species had been classified since the layer was added
+    matched nothing at all.
+
+    Class and confidence remain the fallback for a layer from before the
+    ids, whose ``det_id`` is a running number: there the id names no
+    detection of the frame, or one whose confidence is another's.
+
+    :param candidates: the detections of the clicked feature's frame
+        (:func:`load_pixel_detections` rows)
+    :return: the detection, as a list - empty when nothing fits, several
+        only on the fallback
+    """
+    def same_confidence(detection: dict) -> bool:
+        return confidence is None or abs(
+            float(detection["confidence"]) - float(confidence)
+        ) < _SAME_CONFIDENCE
+
+    if detection_id is not None:
+        try:
+            wanted = int(detection_id)
+        except (TypeError, ValueError):
+            wanted = None
+        by_id = [d for d in candidates if d["detection_id"] == wanted]
+        if by_id and same_confidence(by_id[0]):
+            return by_id[:1]
+
+    if confidence is None:
+        return []
+    alike = [d for d in candidates if same_confidence(d)]
+    if class_id is None:
+        return alike
+    return [d for d in alike if d["class_id"] == class_id]
 
 
 def load_pixel_tracks(target_folder: str,
@@ -407,8 +469,8 @@ def ray_cast_dem_z(
             )
             try:
                 _ = tri_mesh.triangles_tree   # pre-build BVH
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.detail("The DEM mesh's search tree could not be built ahead; it is built at the first use")
             mesh_cache[mesh_path] = tri_mesh
 
         tri_mesh = mesh_cache[mesh_path]
@@ -420,8 +482,8 @@ def ray_cast_dem_z(
         )
         if len(locations) > 0:
             return float(np.max(locations[:, 2]))
-    except Exception:  # nosec B110
-        pass
+    except Exception:
+        quiet.problem("The ground height could not be found by ray casting onto the DEM mesh")
     return None
 
 
@@ -487,8 +549,8 @@ def project_map_point(
                 o = d.get("origin")
                 if o and len(o) >= 3:
                     return (float(o[0]), float(o[1]), float(o[2]))
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem(f"The DEM metadata {json_path} could not be read")
             return None
 
         dem_json_found = None
@@ -542,24 +604,18 @@ def project_map_point(
             fovy = fovy[0]
         rot_vals = meta["rotation"]
 
-        camera = build_camera(meta, t_corr, r_corr, aspect_ratio=1.0)
-
         # ---- Image dimensions (same approach as BoxProjectionWorker) -
         # Read from the first frame in the poses file, not from the
         # specific image_path - matches BoxProjectionWorker exactly.
-        frames_dir = os.path.join(target_folder, f"frames_{modality}")
-        img_width, img_height = 640, 512  # fallback
-        if images:
-            first_file = images[0].get("imagefile", "")
-            candidate = os.path.join(frames_dir, first_file)
-            if first_file and os.path.isfile(candidate):
-                try:
-                    import cv2
-                    img = cv2.imread(candidate)
-                    if img is not None:
-                        img_height, img_width = img.shape[:2]
-                except Exception:  # nosec B110
-                    pass
+        from . import poses as poses_core
+
+        size = poses_core.frame_size(target_folder, modality, images)
+        img_width, img_height = size or (640, 512)  # fallback
+
+        # The camera has the shape of its frames; built square, the cross
+        # hair of a 16:9 frame sat too far from the image centre.
+        camera = build_camera(meta, t_corr, r_corr,
+                              aspect_ratio=poses_core.aspect_ratio(size))
 
         # ---- Project (single point, same as _project_georef_box_to_pixels)
         ox, oy, oz = origin
@@ -594,8 +650,8 @@ def project_map_point(
                     f"{best['detection_id']} "
                     f"at x={(best['gx1'] + best['gx2']) / 2:.3f} "
                     f"y={(best['gy1'] + best['gy2']) / 2:.3f}")
-        except Exception:  # nosec B110
-            pass
+        except Exception:
+            quiet.detail("The nearest geo-referenced detection could not be looked up")
 
         log(
             f"[FoV click | {modality}]  frame={frame_idx}\n"
@@ -604,6 +660,7 @@ def project_map_point(
             f"  Local point    : x={point[0, 0]:.3f}  y={point[0, 1]:.3f}  z={local_z:.3f} ({elev_src})\n"
             f"  Cam location   : {list(meta['location'])}\n"
             f"  Cam rotation   : {list(rot_vals)}\n"
+            f"  Map north      : {_map_north(meta)}\n"
             f"  fovy={fovy}  img={img_width}x{img_height}\n"
             f"  Correction t   : {dict(t_corr)}  r: {dict(r_corr)}\n"
             f"  Projected pixel: px={px:.1f}  py={py:.1f}  in_bounds={in_bounds}"

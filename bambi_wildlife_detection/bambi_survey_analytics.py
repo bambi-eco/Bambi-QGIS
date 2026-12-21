@@ -11,6 +11,9 @@ import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+from .core.survey import chosen_source
+from .core import quiet
+
 
 def _cancelled(message):
     from .bambi_processing import CancelledException
@@ -62,6 +65,20 @@ class SurveyAnalyticsMixin:
         return area
 
     @staticmethod
+    def _surveyed_ground(survey, area=None):
+        """The ground the survey is known to have looked at, as one
+        geometry: each flight's camera footprints inside the survey plot,
+        or the plot itself for a flight without footprints. ``None`` when
+        that is unknown for a flight (no footprints and no plot)."""
+        from .core import habitat, survey_rasters
+
+        return survey_rasters.looked_at_geometry(
+            habitat.monitored_geometry(flight.target_folder,
+                                       survey.modality, area,
+                                       survey.confirmed)
+            for flight in survey.flights)
+
+    @staticmethod
     def _survey_area_mask(area, shape, transform):
         """Boolean raster, True on cells whose centre lies in *area*."""
         import numpy as np
@@ -84,9 +101,10 @@ class SurveyAnalyticsMixin:
         for ``"tracks"`` one point per track (the centroid of its box centres),
         so an animal followed across many frames counts once.
 
-        Read from each flight's store, which applies the population filter of
-        §8.2 - false positives excluded, one tracker run plus the manual one,
-        superseded tracks dropped. *names* are species names (``None`` = all),
+        Read from each flight's store, which applies the population filter
+        (``core.analytics_source``) - false positives excluded, one tracker
+        run plus the manual one, superseded tracks dropped. *names* are
+        species names (``None`` = all),
         translated into each flight's own ids. The provenance lists every
         flight's filter, so a pooled number can be traced back to its rows.
         """
@@ -109,7 +127,7 @@ class SurveyAnalyticsMixin:
                 found, provenance = analytics_source.load_points(
                     flight.target_folder, survey.modality, source,
                     species_ids=ids, include_manual=survey.include_manual,
-                    area=area)
+                    area=area, confirmed=survey.confirmed)
             except analytics_source.AnalyticsError as exc:
                 raise RuntimeError(f"{flight.name}: {exc}") from exc
             provenance["flight"] = flight.name
@@ -123,6 +141,7 @@ class SurveyAnalyticsMixin:
         provenance = {
             "source": source,
             "modality": survey.modality,
+            "confirmed_by_other_camera": bool(survey.confirmed),
             "species": None if names is None else list(names),
             "n_points": len(points),
             "outside_survey_area": sum(
@@ -239,8 +258,8 @@ class SurveyAnalyticsMixin:
 
     def run_density_heatmap(self, config: Dict[str, Any], progress_fn=None,
                             log_fn=None, cancel_check=None):
-        """Generate a density raster - one, or one per species (§8.2)."""
-        source = config.get("density_source", "detections")
+        """Generate a density raster - one, or one per species."""
+        source = chosen_source(config, "density_source")
         self._per_stratum(
             config, source,
             lambda survey, label, names, progress: self._run_density_heatmap_once(
@@ -256,8 +275,12 @@ class SurveyAnalyticsMixin:
         Points come from either geo-referenced detections or tracks (one point
         per track) of every flight of the survey. A Gaussian kernel is applied
         and the result written as a single-band float32 GeoTIFF where each
-        pixel is the estimated point density in animals per hectare. Cells
-        with no signal are set to nodata.
+        pixel is the estimated point density in animals per hectare.
+
+        Ground that is known to have been surveyed - the survey area, the
+        cameras' footprints - carries its density, **zero where no animal
+        was**; everything else is nodata. Where neither is known, only the
+        cells the kernel reaches carry a value (core.survey_rasters).
 
         :param config: Configuration dictionary. Relevant keys:
             ``density_source`` ("detections"|"tracks"), ``density_cell_size`` (m),
@@ -266,7 +289,7 @@ class SurveyAnalyticsMixin:
         import math
         import numpy as np
 
-        source = config.get("density_source", "detections")
+        source = chosen_source(config, "density_source")
         cell_size = float(config.get("density_cell_size", 5.0))
         bandwidth = float(config.get("density_bandwidth", 25.0))
         target_epsg = survey.epsg or config.get("target_epsg", 32633)
@@ -293,12 +316,28 @@ class SurveyAnalyticsMixin:
         if progress_fn:
             progress_fn(20)
 
-        # Grid bounds padded by 3 bandwidths so the kernel tails are captured.
+        from .core import survey_rasters
+
+        # The ground known to have been looked at; its empty parts are a
+        # result (density 0), not a blank.
+        surveyed = self._surveyed_ground(survey, area)
+        if surveyed is None and log_fn:
+            log_fn("Neither a survey area nor the cameras' footprints "
+                   "(Calculate Field of View) say which ground was surveyed: "
+                   "the map shows where animals were and leaves the rest "
+                   "blank, without telling 'no animal' from 'not looked at'.")
+
+        # Grid bounds padded by 3 bandwidths so the kernel tails are captured
+        # - and wide enough for all of the surveyed ground.
         pad = 3.0 * bandwidth
         min_x = pts[:, 0].min() - pad
         max_x = pts[:, 0].max() + pad
         min_y = pts[:, 1].min() - pad
         max_y = pts[:, 1].max() + pad
+        if surveyed is not None:
+            s_min_x, s_min_y, s_max_x, s_max_y = surveyed.bounds
+            min_x, min_y = min(min_x, s_min_x), min(min_y, s_min_y)
+            max_x, max_y = max(max_x, s_max_x), max(max_y, s_max_y)
 
         width = int(math.ceil((max_x - min_x) / cell_size))
         height = int(math.ceil((max_y - min_y) / cell_size))
@@ -312,6 +351,9 @@ class SurveyAnalyticsMixin:
                 log_fn(f"Grid too large, increased cell size to {cell_size:.2f} m")
         width = max(1, width)
         height = max(1, height)
+        # the grid's own extent - whole cells from its top left corner
+        min_x, min_y, max_x, max_y = survey_rasters.snap_bounds(
+            min_x, max_y, width, height, cell_size)
 
         if log_fn:
             log_fn(f"Density grid: {width} x {height} cells")
@@ -347,19 +389,23 @@ class SurveyAnalyticsMixin:
         cell_area_m2 = cell_size * cell_size
         density = smoothed / cell_area_m2 * 10000.0
 
-        # Everything below this threshold is treated as "no signal" (nodata) so
-        # the empty surround renders transparent.
-        nodata = -9999.0
+        # Everything below this threshold is "no signal": the kernel does
+        # not reach there.
+        nodata = survey_rasters.DENSITY_NODATA
         eps = (1.0 / cell_area_m2 * 10000.0) * 1e-4  # ~0 relative to one point
         signal = density > eps
-        if area is not None:
-            # Outside the plot or inside an exclusion zone is not surveyed
-            # ground, so it shows no density at all rather than kernel tails.
-            from rasterio.transform import from_bounds as _from_bounds
-            signal &= self._survey_area_mask(
-                area, density.shape,
-                _from_bounds(min_x, min_y, max_x, max_y, width, height))
-        out = np.where(signal, density, nodata).astype(np.float32)
+        from rasterio.features import geometry_mask as _geometry_mask
+        from rasterio.transform import from_bounds as _from_bounds
+        transform = _from_bounds(min_x, min_y, max_x, max_y, width, height)
+        looked_at = None
+        if surveyed is not None:
+            looked_at = _geometry_mask([surveyed], out_shape=density.shape,
+                                       transform=transform, invert=True)
+        elif area is not None:
+            # Exclusion zones without a plot: not surveyed ground, so no
+            # density there at all rather than kernel tails.
+            signal &= self._survey_area_mask(area, density.shape, transform)
+        out = survey_rasters.density_raster(density, signal, looked_at)
 
         analytics_folder = survey.ensure_analytics_folder()
         stem = f"density_{source}"
@@ -370,7 +416,11 @@ class SurveyAnalyticsMixin:
         bounds = (min_x, min_y, max_x, max_y)
         self._save_single_band_raster(out, out_file, bounds, target_epsg, nodata, log_fn)
 
-        valid = density[signal]
+        # The mean is taken over what the raster holds: all of the surveyed
+        # ground where that is known - its empty parts included -, else the
+        # cells with animals, which says where they were dense and nothing
+        # about the survey as a whole.
+        valid = density[looked_at if looked_at is not None else signal]
         stats = {
             "source": source,
             "camera_suffix": suffix,
@@ -381,17 +431,22 @@ class SurveyAnalyticsMixin:
             "unit": "points_per_hectare",
             "max_density": float(valid.max()) if valid.size else 0.0,
             "mean_density": float(valid.mean()) if valid.size else 0.0,
+            "mean_density_over": ("surveyed_ground" if looked_at is not None
+                                  else "cells_with_animals"),
             "raster": out_file,
             "species": label or None,
             "flights": [f.name for f in survey.flights],
         }
+        if looked_at is not None:
+            stats["surveyed_area_ha"] = float(
+                int(looked_at.sum()) * cell_area_m2 / 10000.0)
         if area is not None:
             stats["survey_area"] = area.describe()
             if area.adjusted_m2:
                 # The plain census figure: animals inside / adjusted area.
                 stats["points_per_ha_in_survey_area"] = (
                     len(points) / (area.adjusted_m2 / 10000.0))
-        # What went into the number, so it can be traced back (§8.2).
+        # What went into the number, so it can be traced back.
         if getattr(self, "_last_analytics_provenance", None):
             stats["population_filter"] = self._last_analytics_provenance
         with open(os.path.join(analytics_folder, f"{stem}.json"),
@@ -463,8 +518,8 @@ class SurveyAnalyticsMixin:
                 try:
                     from rasterio.crs import CRS as RasterioCRS
                     profile['crs'] = RasterioCRS.from_epsg(crs_epsg)
-                except Exception:  # nosec B110
-                    pass
+                except Exception:
+                    quiet.problem(f"EPSG:{crs_epsg} could not be set as the raster's CRS: it is written without one")
             if width > 256 and height > 256:
                 profile.update({'tiled': True, 'blockxsize': 256, 'blockysize': 256})
 
@@ -513,6 +568,15 @@ class SurveyAnalyticsMixin:
                 rows = track_inventory.build_inventory(
                     flight.target_folder, survey.modality,
                     epsg=int(epsg) if epsg else None, species_ids=ids)
+                if survey.confirmed:
+                    # only the animals the other camera saw too
+                    listed = len(rows)
+                    rows = [row for row in rows
+                            if row.get("matched_track") is not None]
+                    if log_fn and listed != len(rows):
+                        log_fn(f"{flight.name}: {listed - len(rows)} "
+                               "track(s) the other camera did not confirm "
+                               "are left out")
             folder = os.path.join(flight.target_folder,
                                   f"analytics_{survey.modality}")
             os.makedirs(folder, exist_ok=True)
@@ -581,12 +645,15 @@ class SurveyAnalyticsMixin:
     # Census summary
     # ------------------------------------------------------------------ #
 
-    def _census_records(self, survey, flight, source, area, log_fn=None):
-        """``{species, sex, age, x, y, approved}`` per counted animal (tracks)
-        or per box (detections) of one flight."""
+    def _census_records(self, survey, flight, source, area, log_fn=None,
+                        found=None):
+        """``{id, group, species, sex, age, x, y, approved}`` per counted
+        animal (tracks) or per box (detections) of one flight - the survey's
+        animals, as every tool sees them
+        (``core.analytics_source.load_animals``). ``group`` is the group the
+        animal is in (*found*, the flight's ``core.groups.FlightGroups``);
+        ``None`` without one."""
         from .core import analytics_source, store as _store
-        from .core import track_inventory
-        from .core.exporters import common
 
         ids = survey.species_ids(flight)
         if ids is not None and not ids:
@@ -596,52 +663,38 @@ class SurveyAnalyticsMixin:
                     flight.target_folder, _store.TRACKS, survey.modality)):
                 raise FileNotFoundError(
                     f"{flight.name}: no {survey.camera_label} tracks yet - "
-                    "run 'Track Animals' for this camera first, or count "
-                    "detections instead.")
-            inventory = track_inventory.build_inventory(
-                flight.target_folder, survey.modality, species_ids=ids)
-            centroids = {}
-            try:
-                # Every track's position, whatever its boxes were labelled:
-                # the species filter already chose the tracks (above).
-                rows, _provenance = analytics_source.load_rows(
-                    flight.target_folder, survey.modality,
-                    include_manual=survey.include_manual)
-                centroids, _untracked = analytics_source.track_centroids(rows)
-            except analytics_source.AnalyticsError:
-                pass  # nothing geo-referenced: every animal is unplaced
-            records = []
-            for row in inventory:
-                x, y = centroids.get(row["track_id"], (None, None))
-                records.append({
-                    "species": row.get("species") or "",
-                    "sex": row.get("sex"), "age": row.get("age"),
-                    "x": x, "y": y, "approved": bool(row.get("approved")),
-                })
-            return records
+                    "run 'Track Animals' for this camera first, or set the "
+                    "survey to count boxes instead.")
+        else:
+            self._require_store(flight.target_folder, _store.DETECTIONS,
+                                survey.modality, "Detect Animals")
+        animals, facts = analytics_source.load_animals(
+            flight.target_folder, survey.modality, source, ids,
+            survey.include_manual, survey.confirmed)
+        if log_fn and facts["excluded_not_an_animal"]:
+            log_fn(f"{flight.name}: {facts['excluded_not_an_animal']} "
+                   "labelled not-an-animal are not counted")
+        if log_fn and facts["unconfirmed"]:
+            log_fn(f"{flight.name}: {facts['unconfirmed']} that the other "
+                   "camera did not confirm are not counted")
+        key = "track_id" if source == "tracks" else "detection_id"
+        return [{"id": animal[key],
+                 "group": None if found is None else found.of(animal[key]),
+                 "species": animal["species"], "sex": animal["sex"],
+                 "age": animal["age"], "x": animal["x"], "y": animal["y"],
+                 "approved": animal["approved"]} for animal in animals]
 
-        self._require_store(flight.target_folder, _store.DETECTIONS,
-                            survey.modality, "Detect Animals")
-        vocabulary = common.load_vocabulary(flight.target_folder)
-        names = vocabulary["species"]
-        enum_labels = vocabulary["enum_labels"]
-        wanted = None if ids is None else set(ids)
-        records = []
-        for row in common.load_detections(flight.target_folder,
-                                          survey.modality):
-            if wanted is not None and row["species_id"] not in wanted:
-                continue
-            attributes = common.resolve_attributes(
-                row.get("attributes"), enum_labels)
-            placed = row.get("gx1") is not None
-            records.append({
-                "species": names.get(row["species_id"], ""),
-                "sex": attributes.get("sex"), "age": attributes.get("age"),
-                "x": (row["gx1"] + row["gx2"]) / 2.0 if placed else None,
-                "y": (row["gy1"] + row["gy2"]) / 2.0 if placed else None,
-                "approved": bool(attributes.get("approved")),
-            })
-        return records
+    def _flight_groups(self, survey, flight, source, log_fn=None):
+        """The animals of a flight divided into groups (``core.groups``), or
+        ``None`` where the flight has nothing stored to divide."""
+        from .core import analytics_source, groups
+
+        try:
+            return groups.for_flight(flight.target_folder, survey.modality,
+                                     source, survey.include_manual,
+                                     survey.confirmed)
+        except analytics_source.AnalyticsError:
+            return None
 
     def _covered_m2(self, survey, flight, area, log_fn=None):
         """Ground the flight's frames saw inside *area* (``None`` without FoV)."""
@@ -661,8 +714,14 @@ class SurveyAnalyticsMixin:
         if not polygons:
             return None
         area_m2, geometry = merged_fov_area(polygons, sorted(polygons))
+        if survey.confirmed and geometry is not None:
+            # an animal could only be confirmed where both cameras looked
+            from .core import habitat
+            geometry = habitat.monitored_geometry(
+                flight.target_folder, survey.modality, None, both=True)
+            area_m2 = 0.0 if geometry is None else float(geometry.area)
         if area is not None:
-            geometry = area.clip(geometry)
+            geometry = None if geometry is None else area.clip(geometry)
             area_m2 = 0.0 if geometry is None else float(geometry.area)
         return area_m2
 
@@ -679,21 +738,36 @@ class SurveyAnalyticsMixin:
         from .core import census
 
         survey = self._survey(config)
-        source = config.get("census_source", "tracks")
+        source = chosen_source(config, "census_source")
         if log_fn:
             log_fn(f"Building the {survey.camera_label} census summary "
                    f"({source}) of {self._flights_note(survey)}...")
         area = self._survey_area(survey, log_fn)
 
+        from .core import groups
+
         flights = []
+        group_rows = []
+        group_distances = {}
+        group_rule = ""
         for index, flight in enumerate(survey.flights):
             if cancel_check and cancel_check():
                 raise _cancelled("Census summary cancelled")
+            found = self._flight_groups(survey, flight, source, log_fn)
             records = self._census_records(survey, flight, source, area,
-                                           log_fn)
+                                           log_fn, found)
             covered = self._covered_m2(survey, flight, area, log_fn)
             flights.append({"name": flight.name, "records": records,
                             "covered_m2": covered})
+            if found is not None:
+                of_flight = groups.survey_rows(
+                    flight.name, found, records,
+                    lambda record: census.counts_inside(record, area))
+                group_rows.extend(of_flight)
+                group_distances[flight.name] = {
+                    name: found.distances.get(name, groups.DEFAULT_DISTANCE_M)
+                    for name in sorted({row["species"] for row in of_flight})}
+                group_rule = found.describe_rule()
             if log_fn:
                 log_fn(f"{flight.name}: {len(records)} {source}")
             if progress_fn:
@@ -703,10 +777,11 @@ class SurveyAnalyticsMixin:
                               species_order=survey.species_names())
         result.update({
             "source": source,
-            "camera": survey.camera_label,
+            "camera": survey.counted_label,
             "crs": f"EPSG:{survey.epsg}" if survey.epsg else None,
             "survey_area": None if area is None else area.describe(),
             "species_filter": survey.species,
+            "group_distances_m": group_distances,
             "notes": (
                 "Minimum counts: no detection probability is modelled. "
                 "per_km2_plot divides by the survey areas minus the "
@@ -715,10 +790,31 @@ class SurveyAnalyticsMixin:
                 "per_km2_covered divides by the ground the frames actually "
                 "saw inside the survey areas, summed across flights."),
         })
+        if group_rule:
+            result["notes"] += (
+                f" Groups: {group_rule} A group counts with its members "
+                "that are counted inside.")
         folder = survey.ensure_analytics_folder()
         stem = f"census_summary_{source}"
         csv_path = census.write_csv(result, os.path.join(folder, f"{stem}.csv"))
         census.write_json(result, os.path.join(folder, f"{stem}.json"))
+
+        # The groups themselves, one row each - what the "groups" column of
+        # the census counts, and what "Add Groups to QGIS" draws.
+        sizes = groups.size_stats(row["counted"] for row in group_rows)
+        groups.write_table_csv(
+            group_rows, os.path.join(folder, f"groups_{source}.csv"))
+        groups.write_table_json({
+            "source": source,
+            "camera": survey.counted_label,
+            "crs": f"EPSG:{survey.epsg}" if survey.epsg else None,
+            "survey_area": None if area is None else area.describe(),
+            "species_filter": survey.species,
+            "rule": group_rule,
+            "group_distances_m": group_distances,
+            "summary": sizes,
+            "groups": group_rows,
+        }, os.path.join(folder, f"groups_{source}.json"))
 
         if log_fn:
             for row in result["rows"]:
@@ -728,6 +824,12 @@ class SurveyAnalyticsMixin:
                 note = f", {density:.2f} /km²" if density is not None else ""
                 log_fn(f"{row['flight']}: {row['inside']} counted"
                        f"{' inside the survey area' if area else ''}{note}")
+            if sizes["groups"]:
+                together = sizes["animals"] - sizes["alone"]
+                log_fn(f"Groups: {sizes['groups']} - {together} animal(s) in "
+                       f"{sizes['groups'] - sizes['alone']} group(s) of two "
+                       f"or more (largest {sizes['largest']}), "
+                       f"{sizes['alone']} alone")
             log_fn(f"Census summary written to {csv_path}")
         if progress_fn:
             progress_fn(100)
@@ -812,8 +914,12 @@ class SurveyAnalyticsMixin:
         but instead of merging image content it counts, per output pixel, how
         many frames contain valid (non-nodata) data at that position. The
         result is a single-band raster where 1 means the ground was imaged
-        once, N means it was seen in N overlapping frames, and nodata (0)
-        means it was never covered.
+        once and N that it was seen in N overlapping frames.
+
+        Inside a survey plot **0 is a value: ground no frame saw, a gap in
+        the survey**, and the raster reaches as far as the plot does;
+        outside the plot is nodata. Without a plot, ground no frame saw is
+        nodata - nothing says it was to be surveyed (core.survey_rasters).
 
         :param config: Configuration dictionary. Relevant keys:
             ``coverage_camera`` ("T"|"W"), ``coverage_cell_size`` (m, 0 =
@@ -919,11 +1025,23 @@ class SurveyAnalyticsMixin:
 
         # Ground outside the survey plot (or inside an exclusion zone) is not
         # part of the survey, so it does not count as covered either.
-        area = self._survey_area(survey, log_fn=log_fn)
-        if area is not None:
-            count[~self._survey_area_mask(area, count.shape, out_transform)] = 0
+        from .core import survey_rasters
 
-        out = count.astype(np.uint16)
+        area = self._survey_area(survey, log_fn=log_fn)
+        inside = excluded = None
+        if area is not None and area.geometry is not None \
+                and not area.geometry.is_empty:
+            # all of the plot is on the map, also where no frame reached
+            count, out_transform = survey_rasters.grow_to_bounds(
+                count, out_transform, area.geometry.bounds)
+            out_height, out_width = count.shape
+            inside = self._survey_area_mask(area, count.shape, out_transform)
+        elif area is not None:
+            excluded = ~self._survey_area_mask(area, count.shape,
+                                               out_transform)
+
+        out = survey_rasters.coverage_raster(count, inside, excluded)
+        nodata_out = survey_rasters.COVERAGE_NODATA
 
         analytics_folder = survey.ensure_analytics_folder()
         output_file = os.path.join(analytics_folder, "coverage_map.tif")
@@ -952,7 +1070,7 @@ class SurveyAnalyticsMixin:
             "compress": "LZW",
             "tiled": True,
             "BIGTIFF": "IF_SAFER",
-            "nodata": 0,
+            "nodata": nodata_out,
         }
         with rasterio.open(output_file, "w", **out_meta) as dst:
             dst.write(out, 1)
@@ -971,7 +1089,7 @@ class SurveyAnalyticsMixin:
 
         # Summary statistics over the covered area.
         px_area_m2 = abs(out_transform.a * out_transform.e)
-        covered = out[out > 0]
+        covered = out[(out > 0) & (out != nodata_out)]
         stats = {
             "camera_suffix": camera_suffix,
             "crs": f"EPSG:{target_epsg}",
@@ -986,6 +1104,10 @@ class SurveyAnalyticsMixin:
                 int((covered >= 2).sum()) * px_area_m2 / 10000.0),
             "raster": output_file,
         }
+        if inside is not None:
+            # ground of the plot no frame saw: 0 on the map
+            stats["gap_area_ha"] = float(
+                int((out == 0).sum()) * px_area_m2 / 10000.0)
         if area is not None:
             stats["survey_area"] = area.describe()
             if area.adjusted_m2:
@@ -1020,12 +1142,12 @@ class SurveyAnalyticsMixin:
 
     def run_distance_sampling(self, config: Dict[str, Any], progress_fn=None,
                               log_fn=None, cancel_check=None):
-        """Fit a detection function - once, or once per species (§8.2).
+        """Fit a detection function - once, or once per species.
 
         A stratum too thin to fit is reported and skipped rather than failing
         the whole run.
         """
-        source = config.get("ds_source", "detections")
+        source = chosen_source(config, "ds_source")
         self._per_stratum(
             config, source,
             lambda survey, label, names, progress:
@@ -1049,7 +1171,10 @@ class SurveyAnalyticsMixin:
 
         :param config: Configuration dictionary. Relevant keys:
             ``ds_source`` ("detections"|"tracks"), ``ds_truncation`` (m or 0/None
-            for automatic 95th-percentile truncation).
+            for automatic 95th-percentile truncation), ``ds_covariates``
+            (let canopy cover and flight height explain detectability:
+            ``core.detection_function``) with ``environment_radius_m``, the
+            radius around an animal its canopy cover is taken over.
 
         The perpendicular distances of every flight of the survey are pooled
         and their flight-route lengths summed into the total effort L,
@@ -1058,7 +1183,7 @@ class SurveyAnalyticsMixin:
         import math
         import numpy as np
 
-        source = config.get("ds_source", "detections")
+        source = chosen_source(config, "ds_source")
         target_epsg = survey.epsg or config.get("target_epsg", 32633)
         project_folders = survey.flights
 
@@ -1069,20 +1194,53 @@ class SurveyAnalyticsMixin:
             progress_fn(5)
 
         # ---- Pool the perpendicular distances and effort L ---------------- #
+        # Every flight brings its surveyed lines - its transect legs, or its
+        # recorded route - and the animals seen from them (core.
+        # distance_effort). The lines of all flights are one sample.
+        from .core import detection_function, distance_effort
+
+        with_covariates = bool(config.get("ds_covariates"))
+        covariate_radius = float(config.get("environment_radius_m", 30.0)) \
+            if with_covariates else None
+        covariate_values = {name: []
+                            for name in detection_function.COVARIATES}
+        covariate_hints = {}
+
         distance_arrays = []
-        transect_length = 0.0
+        line_arrays = []
+        size_arrays = []
+        lines = []
+        effort_kinds = []
+        n_off_effort = 0
         projects_summary = []
         area = self._survey_area(survey, log_fn)
         for i, flight in enumerate(project_folders):
-            d, length = self._load_distance_sampling_project(
-                flight, survey, source, names, log_fn, area=area)
-            distance_arrays.append(d)
-            transect_length += length
+            loaded = self._load_distance_sampling_project(
+                flight, survey, source, names, log_fn, area=area,
+                covariate_radius=covariate_radius)
+            unknown = [None] * int(loaded["distances"].size)
+            for name in covariate_values:
+                covariate_values[name].extend(
+                    loaded["covariates"].get(name) or unknown)
+            for name, hint in loaded["covariate_hints"].items():
+                covariate_hints.setdefault(name, []).append(hint)
+            distance_arrays.append(loaded["distances"])
+            size_arrays.append(loaded["sizes"])
+            line_arrays.append(loaded["line"] + len(lines))
+            lines.extend(dict(line, flight=flight.name)
+                         for line in loaded["lines"])
+            if loaded["effort"] not in effort_kinds:
+                effort_kinds.append(loaded["effort"])
+            n_off_effort += loaded["off_effort"]
             summary = {
                 "name": flight.name,
                 "target_folder": flight.target_folder,
-                "n": int(d.size),
-                "transect_length_m": length,
+                "n": int(loaded["distances"].size),
+                "n_animals": int(loaded["sizes"].sum()),
+                "transect_length_m": loaded["length"],
+                "effort": loaded["effort"],
+                "n_lines": len(loaded["lines"]),
+                "n_off_effort": loaded["off_effort"],
             }
             if area is not None:
                 summary["survey_area"] = area.describe()
@@ -1094,11 +1252,16 @@ class SurveyAnalyticsMixin:
 
         distances = (np.concatenate(distance_arrays) if distance_arrays
                      else np.asarray([], dtype=np.float64))
+        line_index = (np.concatenate(line_arrays) if line_arrays
+                      else np.asarray([], dtype=np.int64))
+        sizes = (np.concatenate(size_arrays) if size_arrays
+                 else np.asarray([], dtype=np.int64))
+        transect_length = float(sum(line["length_m"] for line in lines))
         if distances.size < 2:
             raise RuntimeError(
                 "Not enough perpendicular distances for distance sampling.")
         if transect_length <= 0:
-            raise RuntimeError("The pooled flight routes have zero length.")
+            raise RuntimeError("The pooled survey lines have zero length.")
 
         if progress_fn:
             progress_fn(20)
@@ -1109,14 +1272,36 @@ class SurveyAnalyticsMixin:
             w = float(w_cfg)
         else:
             w = float(np.percentile(distances, 95))
-        x = distances[distances <= w]
+        kept = distances <= w
+        x = distances[kept]
         n = int(x.size)
         if n < 2:
             raise RuntimeError("Truncation distance leaves too few observations.")
+        line_counts = np.bincount(
+            line_index[kept], minlength=len(lines)).tolist()
+        line_animals = np.bincount(
+            line_index[kept], weights=sizes[kept],
+            minlength=len(lines)).tolist()
+        for line, count, animals in zip(lines, line_counts, line_animals):
+            line["n"] = int(count)
+            line["animals"] = int(round(animals))
+
+        # An observation is a group (core.distance_effort): n counts groups,
+        # and the animals come back in through the mean group size.
+        group_sizes = sizes[kept]
+        n_animals = int(group_sizes.sum())
+        size = distance_effort.group_size(group_sizes.tolist())
+        grouped = n_animals > n
+        bias = distance_effort.size_bias(x.tolist(), group_sizes.tolist()) \
+            if grouped else None
 
         if log_fn:
             log_fn(f"n={n} observations, transect length L={transect_length:.1f} m, "
                    f"truncation w={w:.2f} m")
+            if grouped:
+                log_fn(f"The {n} observations are groups of {n_animals} "
+                       f"animals: mean group size {size['mean']:.2f} "
+                       f"(SE {size['se']:.2f}), largest {size['largest']}")
         if progress_fn:
             progress_fn(40)
 
@@ -1131,22 +1316,107 @@ class SurveyAnalyticsMixin:
         if not models:
             raise RuntimeError("Detection-function fitting failed for all models.")
 
+        # ---- ... and those that know the conditions ---------------------- #
+        # Canopy cover and flight height may explain how far away an animal
+        # is seen (core.detection_function). Every key with every subset of
+        # the covariates the survey can offer is a candidate beside the two
+        # plain models; the lowest AIC decides.
+        covariates = None
+        usable = {}
+        if with_covariates:
+            kept_index = np.flatnonzero(kept)
+            usable, refused = detection_function.usable(
+                {name: [values[i] for i in kept_index]
+                 for name, values in covariate_values.items()}, n)
+            for name, reason in refused.items():
+                hints = covariate_hints.get(name)
+                if hints and "known for" in reason:
+                    refused[name] = reason + ": " + "; ".join(hints)
+                if log_fn:
+                    log_fn(f"  {detection_function.label(name)} is not "
+                           f"used: {refused[name]}")
+            for key in detection_function.KEYS:
+                for subset in detection_function.subsets(list(usable)):
+                    fitted = detection_function.fit(
+                        x, w, key, {name: usable[name] for name in subset})
+                    if fitted is None:
+                        continue
+                    params = {"sigma_at_mean": math.exp(
+                        float(fitted.theta[0]))}
+                    if fitted.shape is not None:
+                        params["b"] = fitted.shape
+                    for row in fitted.coefficients():
+                        params[f"per_{row['name']}"] = row["coefficient"]
+                    models.append({
+                        "name": fitted.name, "params": params,
+                        "log_likelihood": fitted.log_likelihood,
+                        "aic": fitted.aic,
+                        "esw": float(n / np.sum(1.0 / fitted.mu)),
+                        "cv_esw": None, "g": fitted.mean_curve,
+                        "fit": fitted, "covariates": list(subset),
+                    })
+                    if log_fn:
+                        log_fn(f"  {fitted.name}: AIC={fitted.aic:.2f}")
+            covariates = {
+                "considered": {
+                    name: {"label": detection_function.label(name),
+                           "unit": detection_function.unit(name),
+                           "mean": float(np.mean(values)),
+                           "min": float(np.min(values)),
+                           "max": float(np.max(values))}
+                    for name, values in usable.items()},
+                "not_used": refused,
+                "radius_m": covariate_radius,
+                "in_best_model": [],
+                "effects": [],
+            }
+
         best = min(models, key=lambda m: m["aic"])
         if progress_fn:
             progress_fn(70)
 
         # ---- Density / abundance ----------------------------------------- #
-        esw = best["esw"]          # effective strip half-width (m)
-        p = esw / w                # average detection probability
-        density_m2 = n / (2.0 * esw * transect_length)
-        density_km2 = density_m2 * 1e6
         covered_area_m2 = 2.0 * w * transect_length
-        abundance_covered = density_m2 * covered_area_m2  # == n / p
+        if best.get("fit") is not None:
+            # each observation stands for the animals its own strip width
+            # says it does; the variation between the lines carries that of
+            # the group sizes with it
+            chosen = {name: usable[name] for name in best["covariates"]}
+            estimated = detection_function.estimate(
+                best["fit"], group_sizes, line_index[kept],
+                [line["length_m"] for line in lines], chosen)
+            esw = estimated["esw_m"]
+            p = estimated["detection_probability"]
+            group_density_m2 = estimated["group_density_m2"]
+            density_m2 = estimated["density_m2"]
+            cv_n = estimated["cv_encounter"]
+            variance_method = estimated["encounter_variance"]
+            cv_esw = estimated["cv_detection"]
+            cv_density = estimated["cv_density"]
+            covariates["in_best_model"] = list(best["covariates"])
+            covariates["effects"] = detection_function.effects(
+                best["fit"], chosen)
+        else:
+            esw = best["esw"]          # effective strip half-width (m)
+            p = esw / w                # average detection probability
+            group_density_m2 = n / (2.0 * esw * transect_length)
+            density_m2 = group_density_m2 * size["mean"]
 
-        # Combine encounter-rate (Poisson) and detection-function CVs.
-        cv_n = 1.0 / math.sqrt(n)
-        cv_esw = best["cv_esw"]
-        cv_density = math.sqrt(cv_n * cv_n + cv_esw * cv_esw)
+            # Combine the encounter-rate and detection-function CVs. The
+            # encounter rate varies between lines by more than chance
+            # alone, so its variance is measured between them wherever
+            # there are two.
+            cv_n, variance_method = distance_effort.encounter_rate_cv(
+                line_counts, [line["length_m"] for line in lines])
+            if cv_n is None:
+                cv_n, variance_method = (1.0 / math.sqrt(n),
+                                         distance_effort.POISSON)
+            cv_esw = best["cv_esw"]
+            cv_size = size["cv"] or 0.0
+            cv_density = math.sqrt(
+                cv_n * cv_n + cv_esw * cv_esw + cv_size * cv_size)
+        density_km2 = density_m2 * 1e6
+        abundance_covered = density_m2 * covered_area_m2  # == n / p
         ci_d = self._lognormal_ci(density_km2, cv_density)
         ci_n = self._lognormal_ci(abundance_covered, cv_density)
 
@@ -1161,21 +1431,80 @@ class SurveyAnalyticsMixin:
         # Abundance for the survey plot: density x adjusted area.
         survey_area_m2 = None if area is None else area.adjusted_m2
 
-        notes = (
-            "Encounter-rate variance uses a Poisson approximation (CV = 1/sqrt(n)); "
-            "abundance is reported for the covered strip area 2*w*L. Multiply density "
-            "by your study-area size for a study-area abundance estimate."
-        )
+        n_lines = sum(1 for line in lines if line["length_m"] > 0)
+        notes = ("The effort L is " + " / ".join(
+            distance_effort.EFFORT_TEXT[kind] for kind in effort_kinds) + ". ")
+        if n_off_effort:
+            notes += (f"{n_off_effort} observation(s) seen outside the "
+                      "transect legs - in transit - are not counted. ")
+        if variance_method == distance_effort.BETWEEN_LINES:
+            notes += (
+                f"The encounter-rate variance is measured between the "
+                f"{n_lines} lines (Buckland et al. 2001, eq. 3.4), so it "
+                "includes how unevenly the animals are spread. ")
+        else:
+            notes += (
+                "With a single line the encounter-rate variance is a Poisson "
+                "approximation (CV = 1/sqrt(n)), which is too small when "
+                "animals are clumped - define transects, or pool several "
+                "flights, to measure it. ")
+        if grouped:
+            notes += (
+                f"Animals that were together are one observation: the "
+                f"detection function is fitted to the {n} groups, at the "
+                "distance of the middle of each, and the density of animals "
+                "is the density of groups times the mean group size "
+                f"({size['mean']:.2f}, SE {size['se']:.2f}), whose "
+                "uncertainty is part of the interval. ")
+            if bias and bias["suspected"]:
+                notes += (
+                    "Larger groups were seen from further away (r = "
+                    f"{bias['correlation']:.2f}, p = {bias['p_value']:.2f}): "
+                    "near the limit of the strip a large group is noticed "
+                    "more easily than a small one, so the mean group size - "
+                    "and with it the density - may be too high. ")
+        if covariates is not None:
+            if covariates["in_best_model"]:
+                named = " and ".join(
+                    detection_function.label(name)
+                    for name in covariates["in_best_model"])
+                notes += (
+                    f"The detection function depends on {named}: how fast "
+                    "detectability falls off with distance is fitted "
+                    "together with what the conditions do to it (Marques "
+                    "and Buckland 2003), and the model was chosen by AIC "
+                    "from the plain models and every combination of the "
+                    "covariates. Each observation stands for the animals "
+                    "its own strip width says it does - the effective strip "
+                    "width and the detection probability given are the "
+                    "averages over the observations - and the uncertainty "
+                    "of the density is measured between the lines "
+                    "(group sizes included) plus what not knowing the "
+                    "coefficients adds. ")
+            elif covariates["considered"]:
+                notes += (
+                    "Canopy cover and flight height were offered to the "
+                    "detection function, and a model without them describes "
+                    "the distances as well (lower AIC): they are not used. ")
+            else:
+                notes += (
+                    "Canopy cover and flight height were asked for but could "
+                    "not be offered to the detection function (see why "
+                    "above). ")
+        notes += (
+            "Abundance is reported for the covered strip area 2*w*L. Multiply "
+            "density by your study-area size for a study-area abundance "
+            "estimate.")
         if area is not None:
             notes += (
                 " A survey area was applied: observations outside the plot or "
-                "inside an exclusion zone were dropped, and the effort L is the "
-                "length of flight route inside the area.")
+                "inside an exclusion zone were dropped, and a line is as long "
+                "as the part of it inside the area.")
         if len(project_folders) > 1:
             notes += (
                 " Several flights were pooled: their perpendicular distances "
-                "were combined and their flight-route lengths summed into the "
-                "total effort L, assuming a shared detection function."
+                "were combined and their lines taken as one sample, assuming "
+                "a shared detection function."
             )
 
         result = {
@@ -1183,10 +1512,30 @@ class SurveyAnalyticsMixin:
             "crs": f"EPSG:{target_epsg}",
             "n": n,
             "n_before_truncation": int(distances.size),
+            # what the n observations are: groups, and the animals in them
+            "n_groups": n,
+            "n_animals": n_animals,
+            "mean_group_size": size["mean"],
+            "group_size_se": size["se"],
+            "group_size_cv": size["cv"],
+            "largest_group": size["largest"],
+            "group_density_per_km2": group_density_m2 * 1e6,
+            "group_size_bias": bias,
             "n_projects": len(project_folders),
             "flights": [f.name for f in project_folders],
             "projects": projects_summary,
             "transect_length_m": transect_length,
+            "effort": effort_kinds,
+            "n_lines": n_lines,
+            "lines": [{"flight": line["flight"], "name": line["name"],
+                       "length_m": line["length_m"], "n": line["n"],
+                       "animals": line["animals"]}
+                      for line in lines],
+            "n_off_effort": n_off_effort,
+            "encounter_rate_cv": cv_n,
+            "encounter_rate_variance": variance_method,
+            "detection_cv": cv_esw,
+            "covariates": covariates,
             "truncation_m": w,
             "best_model": best["name"],
             "effective_strip_width_m": esw,
@@ -1213,6 +1562,7 @@ class SurveyAnalyticsMixin:
                     "log_likelihood": m["log_likelihood"],
                     "aic": m["aic"],
                     "esw_m": m["esw"],
+                    "covariates": m.get("covariates", []),
                 }
                 for m in models
             ],
@@ -1239,6 +1589,8 @@ class SurveyAnalyticsMixin:
                        f"{int(distances.size)} observations, "
                        f"total L={transect_length:.1f} m")
             log_fn(f"Best model: {best['name']} (AIC={best['aic']:.2f})")
+            for row in (covariates or {}).get("effects", []):
+                log_fn("  " + detection_function.effect_sentence(row))
             log_fn(f"ESW={esw:.2f} m, detection probability p={p:.3f}")
             log_fn(f"Density={density_km2:.3f} /km^2 "
                    f"(95% CI {ci_d[0]:.3f}-{ci_d[1]:.3f})")
@@ -1254,30 +1606,45 @@ class SurveyAnalyticsMixin:
             progress_fn(100)
 
     def _load_distance_sampling_project(self, flight, survey, source,
-                                        names=None, log_fn=None, area=None):
-        """Perpendicular distances and flight-route length L for one flight.
+                                        names=None, log_fn=None, area=None,
+                                        covariate_radius=None):
+        """One flight's surveyed lines and the perpendicular distances of the
+        animals seen from them.
 
-        Returns ``(distances, transect_length_m)`` - a numpy array of the
-        finite, non-negative perpendicular distances and the flight-route
-        length in metres. Errors name the flight so a pooled run can say
-        which one is at fault.
+        Returns ``{"distances", "line", "sizes", "lines", "length",
+        "effort", "off_effort", "covariates", "covariate_hints"}``. An
+        observation is a group of animals that
+        were together (``core.groups``; an animal alone is a group of one):
+        the distance of each group's middle from the line and, aligned with
+        it, the index of the line the group was seen from and the number of
+        animals in it; the lines (``core.distance_effort.flight_lines``)
+        with their summed length; how the lines were found; and how many
+        animals lay on no line.
+        Errors name the flight so a pooled run can say which one is at fault.
+
+        With a *covariate_radius* (metres) each observation also comes with
+        the conditions it was seen in (``core.detection_function``):
+        ``covariates`` is ``name -> value per observation`` (``None`` where
+        not known) and ``covariate_hints`` says, per covariate, why this
+        flight could not tell.
 
         With a survey *area*, observations whose position lies outside it are
-        dropped and L is only the route length inside it - effort and
+        dropped and a line is as long as the part of it inside - effort and
         observations must describe the same region.
         """
         import numpy as np
+        from .core import distance_effort
         from .core.survey import route_suffix
 
         target_folder = flight.target_folder
         m = survey.modality
         if source == "tracks":
             perp_name = f"perpendicular_tracks_{m}.json"
-            list_key, dist_key = "tracks", "distance_m"
+            list_key, dist_key, frame_key = "tracks", "distance_m", "last_frame"
             prereq = "Calculate Track Perpendicular"
         else:
             perp_name = f"perpendicular_{m}.json"
-            list_key, dist_key = "perpendiculas", "distance_m"
+            list_key, dist_key, frame_key = "perpendiculas", "distance_m", "frame"
             prereq = "Calculate Perpendicular"
         fr_suffix = route_suffix(target_folder, m, perp_name) or m
         perp_file = os.path.join(
@@ -1291,12 +1658,22 @@ class SurveyAnalyticsMixin:
         with open(perp_file, 'r', encoding='utf-8') as f:
             perp_data = json.load(f)
         entries = [e for e in perp_data.get(list_key, []) if dist_key in e]
-        species_ids = survey.species_ids(flight, names)
-        if species_ids is not None:
-            # class_id is the resolved species for anything the store wrote;
-            # an entry without one predates that and cannot be attributed.
-            wanted = set(species_ids)
-            entries = [e for e in entries if e.get("class_id") in wanted]
+        # What each observation counts as is what its animal (or box) is
+        # now, not what the last box was called when the distances were
+        # written - so this agrees with the census, and a classification
+        # made since applies. False positives marked since are dropped.
+        from .core import analytics_source
+        entries, n_false = analytics_source.select_entries(
+            entries, "track_id" if source == "tracks" else "det_idx",
+            analytics_source.current_species(
+                target_folder, m, source, survey.include_manual),
+            survey.species_ids(flight, names),
+            only=(analytics_source.confirmed_ids(target_folder, m, source)
+                  if survey.confirmed else None))
+        if n_false and log_fn:
+            log_fn(f"  {flight.name}: {n_false} observation(s) labelled "
+                   "not-an-animal since the distances were calculated are "
+                   "not counted")
         self._last_ds_outside_area = 0
         if area is not None:
             def _inside(entry):
@@ -1307,18 +1684,213 @@ class SurveyAnalyticsMixin:
             before = len(entries)
             entries = [e for e in entries if _inside(e)]
             self._last_ds_outside_area = before - len(entries)
-        distances = np.asarray(
-            [float(e[dist_key]) for e in entries], dtype=np.float64)
-        distances = distances[np.isfinite(distances) & (distances >= 0)]
 
+        # ---- The surveyed lines ------------------------------------------- #
+        lines, effort = self._distance_sampling_lines(
+            flight, survey, area, fr_suffix, log_fn)
+        if sum(line["length_m"] for line in lines) <= 0:
+            where = " inside the survey area" if area is not None else ""
+            raise RuntimeError(
+                f"The survey lines of {flight.name} have zero length{where}.")
+
+        # ---- The animals seen from them, group by group -------------------- #
+        id_key = "track_id" if source == "tracks" else "det_idx"
+
+        def place(entry, key):
+            point = entry.get(key) or []
+            return (point[0], point[1]) if len(point) >= 2 else None
+
+        seen = []
+        kept_entries = []
+        for entry in entries:
+            distance = float(entry[dist_key])
+            if not (np.isfinite(distance) and distance >= 0):
+                continue
+            if effort == distance_effort.TRANSECTS:
+                index = distance_effort.line_of_frame(
+                    lines, entry.get(frame_key))     # None: seen in transit
+            else:
+                index = 0
+            seen.append({"id": entry.get(id_key), "distance_m": distance,
+                         "line": index,
+                         "centre": place(entry, "detection_center"),
+                         "foot": place(entry, "foot_point")})
+            kept_entries.append(entry)
+        covariate_hints = {}
+        if covariate_radius is not None:
+            conditions, covariate_hints = self._distance_sampling_conditions(
+                flight, survey, kept_entries, frame_key, covariate_radius)
+            for animal, of_animal in zip(seen, conditions):
+                animal["covariates"] = of_animal
+        found = self._flight_groups(survey, flight, source, log_fn)
+        observations, off_effort = distance_effort.group_observations(
+            seen, None if found is None else found.of)
+        distances = [o["distance_m"] for o in observations]
+        line_index = [o["line"] for o in observations]
+        sizes = [o["size"] for o in observations]
+        from .core import detection_function
+        covariates = {
+            name: [(o.get("covariates") or {}).get(name)
+                   for o in observations]
+            for name in detection_function.COVARIATES
+        } if covariate_radius is not None else {}
+
+        length = float(sum(line["length_m"] for line in lines))
+        if log_fn:
+            if area is not None:
+                log_fn(f"  Survey area: {self._last_ds_outside_area} "
+                       "observation(s) outside dropped")
+            note = (f", {off_effort} seen outside the transect legs not "
+                    "counted" if off_effort else "")
+            animals = sum(sizes)
+            what = (f"{len(distances)} group(s) of {animals} animals"
+                    if animals > len(distances)
+                    else f"{len(distances)} distance(s)")
+            log_fn(f"  {flight.name}: {what} on "
+                   f"{len(lines)} line(s), L={length:.1f} m "
+                   f"({distance_effort.EFFORT_TEXT[effort]}){note}")
+        return {
+            "distances": np.asarray(distances, dtype=np.float64),
+            "line": np.asarray(line_index, dtype=np.int64),
+            "sizes": np.asarray(sizes, dtype=np.int64),
+            "lines": lines,
+            "length": length,
+            "effort": effort,
+            "off_effort": off_effort,
+            "covariates": covariates,
+            "covariate_hints": covariate_hints,
+        }
+
+    def _distance_sampling_conditions(self, flight, survey, entries,
+                                      frame_key, radius):
+        """The conditions each animal of a flight was seen in, for the
+        detection function to be explained by
+        (``core.detection_function``).
+
+        * **canopy cover** - the tree cover (percent) within *radius*
+          metres of the animal, from the flight's land-cover step;
+        * **flight height** - how high the camera was above the animal on
+          the frame its distance was measured on: the frame's altitude
+          (the poses, shifted by the DEM's origin) less the ground the
+          animal stood on.
+
+        :return: ``(conditions, hints)`` - per entry ``{name: value or
+            None}``, and per covariate this flight knows nothing of the
+            reason, in words
+        """
+        import math
+
+        from .core import (
+            agl_profile, detection_function, environment, habitat)
+
+        canopy_key, height_key = (detection_function.CANOPY,
+                                  detection_function.HEIGHT)
+        conditions = [{canopy_key: None, height_key: None} for _ in entries]
+        hints = {}
+        centres = [entry.get("detection_center") or [] for entry in entries]
+
+        # ---- canopy cover -------------------------------------------------- #
+        path = environment.layer_path(flight.target_folder, "tree_cover")
+        if not os.path.isfile(path):
+            hints[canopy_key] = (
+                f"{flight.name} has no tree-cover layer - run 'Land Cover' "
+                "of the Environmental Context")
+        else:
+            try:
+                array, grid = environment.read_raster(path)
+                placed = [index for index, centre in enumerate(centres)
+                          if len(centre) >= 2]
+                values = habitat.sample_mean(
+                    array, grid,
+                    [(float(centres[index][0]), float(centres[index][1]))
+                     for index in placed], float(radius))
+                for index, value in zip(placed, values):
+                    conditions[index][canopy_key] = value
+            except Exception as exc:  # noqa: BLE001 - a covariate is extra
+                quiet.problem(f"The tree-cover layer of {flight.name} could "
+                              "not be read: canopy cover is left out")
+                hints[canopy_key] = (f"the tree-cover layer of {flight.name} "
+                                     f"could not be read ({exc})")
+
+        # ---- flight height -------------------------------------------------- #
+        images = []
+        poses_path = os.path.join(flight.target_folder,
+                                  f"poses_{survey.modality}.json")
+        if os.path.isfile(poses_path):
+            with open(poses_path, "r", encoding="utf-8") as handle:
+                images = json.load(handle).get("images", [])
+        origin = agl_profile.dem_origin(
+            (flight.dem_path or "").strip(), (flight.dem or "").strip(),
+            flight.target_folder)
+        if not images:
+            hints[height_key] = (f"{flight.name} has no frame positions "
+                                 f"(poses_{survey.modality}.json)")
+        elif origin is None:
+            hints[height_key] = (
+                f"the DEM origin of {flight.name} is not known - set the "
+                "DEM on the flight's Input tab")
+        else:
+            for index, (entry, centre) in enumerate(zip(entries, centres)):
+                frame = entry.get(frame_key)
+                if frame is None or len(centre) < 3:
+                    continue
+                try:
+                    location = images[int(frame)].get("location") or []
+                    altitude = float(location[2]) + origin[2]
+                    height = altitude - float(centre[2])
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if math.isfinite(height) and height > 0:
+                    conditions[index][height_key] = height
+        return conditions, hints
+
+    def _distance_sampling_lines(self, flight, survey, area, fr_suffix,
+                                 log_fn=None):
+        """The surveyed lines of *flight* and how they were found
+        (``core.distance_effort``): its transect legs, else its recorded
+        route - and, only when the frames' positions are not to be had, the
+        whole flight route as before."""
+        import numpy as np
+        from .core import distance_effort
+        from .core.survey import route_suffix
+        from .core.transects import TransectStore
+
+        target_folder = flight.target_folder
+        m = survey.modality
+
+        images = []
+        poses_path = os.path.join(target_folder, f"poses_{m}.json")
+        if os.path.exists(poses_path):
+            with open(poses_path, 'r', encoding='utf-8') as f:
+                images = json.load(f).get("images", [])
+
+        if images:
+            transects = []
+            store = TransectStore(target_folder, m)
+            if store.load():
+                transects = store.ordered()
+                for transect in transects:
+                    transect.clamp(len(images))
+            # The positions are mesh-local; the survey area is in the world
+            # CRS, so they are shifted by the flight's DEM origin to clip.
+            offset = (0.0, 0.0)
+            if area is not None:
+                x_offset, y_offset, _source = self._resolve_population_origin(
+                    flight, log_fn)
+                offset = (x_offset, y_offset)
+            return distance_effort.flight_lines(
+                images, transects, area=area, offset=offset)
+
+        # No frame positions: the flight log is all there is to measure.
         route_folder = route_suffix(target_folder, m) or fr_suffix
         route_file = os.path.join(
             target_folder, f"flight_route_{route_folder}",
             "flight_route.geojson")
         if not os.path.exists(route_file):
             raise FileNotFoundError(
-                f"{flight.name}: flight_route.geojson not found. "
-                "Please run 'Generate Flight Route' first.")
+                f"{flight.name}: neither poses_{m}.json nor "
+                "flight_route.geojson found. Please extract the frames (or "
+                "run 'Generate Flight Route') first.")
         with open(route_file, 'r', encoding='utf-8') as f:
             route_geojson = json.load(f)
         route_coords = None
@@ -1331,27 +1903,18 @@ class SurveyAnalyticsMixin:
                 f"The flight route of {flight.name} does not contain a valid "
                 "LineString.")
         rc = np.asarray(route_coords, dtype=np.float64)
-        seg = np.diff(rc[:, :2], axis=0)
-        transect_length = float(np.hypot(seg[:, 0], seg[:, 1]).sum())
-        if transect_length <= 0:
-            raise RuntimeError(
-                f"The flight route of {flight.name} has zero length.")
         if area is not None:
-            full_length = transect_length
-            transect_length = area.clipped_length(rc[:, :2].tolist())
-            if transect_length <= 0:
-                raise RuntimeError(
-                    f"The flight route of {flight.name} never enters the "
-                    "survey area.")
-            if log_fn:
-                log_fn(f"  Survey area: {self._last_ds_outside_area} "
-                       f"observation(s) outside dropped; route inside "
-                       f"{transect_length:.1f} of {full_length:.1f} m")
-
+            length = area.clipped_length(rc[:, :2].tolist())
+        else:
+            seg = np.diff(rc[:, :2], axis=0)
+            length = float(np.hypot(seg[:, 0], seg[:, 1]).sum())
         if log_fn:
-            log_fn(f"  {flight.name}: {int(distances.size)} distance(s), "
-                   f"L={transect_length:.1f} m")
-        return distances, transect_length
+            log_fn(f"  Warning: {flight.name} has no poses_{m}.json - the "
+                   "whole flight route counts as effort, take-off and "
+                   "transit included")
+        return ([{"name": "flight route", "first_frame": 0,
+                  "last_frame": 0, "length_m": float(length)}],
+                distance_effort.FLIGHT_ROUTE)
 
     def _fit_detection_function(self, name, x, w, log_fn=None):
         """Fit a detection function by MLE; returns a dict of results or None.
@@ -1513,9 +2076,9 @@ class SurveyAnalyticsMixin:
     def run_population_estimation(self, config: Dict[str, Any],
                                   progress_fn=None, log_fn=None,
                                   cancel_check=None):
-        """Estimate a population - once, or once per species (§8.2)."""
+        """Estimate a population - once, or once per species."""
         self._per_stratum(
-            config, "tracks",
+            config, chosen_source(config, "pop_source"),
             lambda survey, label, names, progress:
                 self._run_population_estimation_once(
                     config, survey, label, names, progress, log_fn,
@@ -1693,13 +2256,16 @@ class SurveyAnalyticsMixin:
             )
 
         result.update({
-            "camera": camera_label,
+            "camera": survey.counted_label,
             "crs": f"EPSG:{target_epsg}",
             "truncation_m": truncation,
             "n_projects": len(entries),
             "flights": [f.name for f in entries],
             "survey_area": None if area is None else area.describe(),
             "projects": projects_summary,
+            # What was counted on the transects: "tracks" (animals) or
+            # "detections" (boxes). The n_tracks_* keys keep their names.
+            "source": chosen_source(config, "pop_source"),
             "n_tracks": agg["n_tracks"],
             "n_tracks_assigned": agg["n_assigned"],
             "n_tracks_truncated": agg["n_truncated"],
@@ -1711,8 +2277,8 @@ class SurveyAnalyticsMixin:
             "transects": combined_rows,
             "notes": notes,
         })
-        # An estimate without a record of what it counted is unauditable
-        # (§8.2). Built from this run's own filter rather than read off the
+        # An estimate without a record of what it counted is unauditable.
+        # Built from this run's own filter rather than read off the
         # processor, which would describe whichever analytic ran last.
         result["population_filter"] = {
             "modality": suffix,
@@ -1830,8 +2396,17 @@ class SurveyAnalyticsMixin:
         target_folder = flight.target_folder
         target_epsg = survey.epsg or config.get("target_epsg", 32633)
         suffix = survey.modality
-        fr_suffix = route_suffix(target_folder, suffix,
-                                 f"perpendicular_tracks_{suffix}.json") or suffix
+        # What is counted on the transects: animals, each at the position
+        # "Calculate Track Perpendicular" measured it from, or - for a
+        # survey that counts boxes - every box of "Calculate Perpendicular".
+        source = chosen_source(config, "pop_source")
+        if source == "tracks":
+            perp_name = f"perpendicular_tracks_{suffix}.json"
+            perp_step, unit = "Calculate Track Perpendicular", "track(s)"
+        else:
+            perp_name = f"perpendicular_{suffix}.json"
+            perp_step, unit = "Calculate Perpendicular", "box(es)"
+        fr_suffix = route_suffix(target_folder, suffix, perp_name) or suffix
         truncation = float(config.get("pop_truncation", 0.0) or 0.0)
 
         if log_fn:
@@ -1877,24 +2452,56 @@ class SurveyAnalyticsMixin:
 
         # ---- Track perpendicular distances -------------------------------- #
         perp_file = os.path.join(
-            target_folder, f"flight_route_{fr_suffix}",
-            f"perpendicular_tracks_{suffix}.json")
-        if not os.path.exists(perp_file):
+            target_folder, f"flight_route_{fr_suffix}", perp_name)
+        # A flight on which nothing was found has no tracks, so "Calculate
+        # Track Perpendicular" cannot have run on it - but it was surveyed,
+        # and its transects count with zero animals. It used to be refused,
+        # and a density without the empty flights is too high.
+        from .core import analytics_source
+        searched_and_empty = analytics_source.has_no_animals(
+            target_folder, suffix)
+        if os.path.exists(perp_file) and not searched_and_empty:
+            with open(perp_file, 'r', encoding='utf-8') as f:
+                document = json.load(f)
+            if source == "tracks":
+                tracks = document.get("tracks", [])
+            else:
+                # A box, in the shape of a track entry.
+                tracks = [{"track_id": None,
+                           "detection_id": entry.get("det_idx"),
+                           "last_frame": entry.get("frame"),
+                           "class_id": entry.get("class_id"),
+                           "detection_center": entry.get("detection_center")}
+                          for entry in document.get("perpendiculas", [])]
+        elif searched_and_empty:
+            tracks = []
+            if log_fn:
+                log_fn("No animals were detected on this flight: its "
+                       "transects count with zero animals")
+        else:
             raise FileNotFoundError(
                 f"{os.path.basename(perp_file)} not found in {target_folder}. "
-                "Please run 'Calculate Track Perpendicular' first."
+                f"Please run '{perp_step}' first."
             )
-        with open(perp_file, 'r', encoding='utf-8') as f:
-            tracks = json.load(f).get("tracks", [])
 
-        # class_id is the resolved species for anything the store wrote, so
-        # the filter is applied here rather than where the file was written -
-        # otherwise every species in a per-species run gets the same tracks
-        # and the same numbers under a different name.
+        # The species filter is applied here rather than where the file was
+        # written - otherwise every species in a per-species run gets the
+        # same tracks and the same numbers under a different name. And each
+        # entry counts as what its animal (or box) is now: the file's
+        # class_id is what the last box was called when it was written,
+        # which is not what the census calls the animal.
+        tracks, n_false = analytics_source.select_entries(
+            tracks, "track_id" if source == "tracks" else "detection_id",
+            analytics_source.current_species(
+                target_folder, suffix, source, survey.include_manual),
+            survey.species_ids(flight, names),
+            only=(analytics_source.confirmed_ids(
+                target_folder, suffix, source)
+                if survey.confirmed else None))
         species_ids = survey.species_ids(flight, names)
-        if species_ids is not None:
-            wanted = set(species_ids)
-            tracks = [t for t in tracks if t.get("class_id") in wanted]
+        if n_false and log_fn:
+            log_fn(f"{n_false} {unit} labelled not-an-animal since the "
+                   "distances were calculated are not counted")
 
         # The survey plot: animals outside it (or inside an exclusion zone)
         # are not part of the census, and neither is their ground.
@@ -1909,21 +2516,24 @@ class SurveyAnalyticsMixin:
             tracks = [t for t in tracks if _in_area(t)]
             n_outside_survey_area = before - len(tracks)
             if log_fn:
-                log_fn(f"{n_outside_survey_area} track(s) outside the survey "
+                log_fn(f"{n_outside_survey_area} {unit} outside the survey "
                        "area are not counted")
 
-        if not tracks:
+        # No track left is a result, not an error: the flight's transects
+        # were flown and count with zero animals. Refusing the flight - as
+        # this did - left it out of the pooled density, which is then too
+        # high; and a species absent from one flight could not be estimated
+        # over the survey at all.
+        if not tracks and not searched_and_empty and log_fn:
             if survey_area is not None and n_outside_survey_area:
-                raise RuntimeError(
-                    f"Every track in {target_folder} lies outside its survey "
-                    "area (or inside an exclusion zone).")
-            if species_ids is not None:
-                raise RuntimeError(
-                    "No tracks with perpendicular distances match the "
-                    f"selected species in {target_folder}. Re-run 'Calculate "
-                    "Track Perpendicular' if the tracks changed since.")
-            raise RuntimeError(
-                f"No tracks with perpendicular distances found in {target_folder}.")
+                why = ("everything counted lies outside the survey area (or "
+                       "inside an exclusion zone)")
+            elif species_ids is not None:
+                why = "nothing is of the selected species"
+            else:
+                why = f"there are no {unit} with perpendicular distances"
+            log_fn(f"Flight {flight.name}: {why} - its transects count with "
+                   "zero animals")
 
         # ---- Monitored area per transect (union of the frame FoVs) --------- #
         # Computed before the assignment: a track only counts towards a
@@ -2009,7 +2619,7 @@ class SurveyAnalyticsMixin:
         n_truncated = sum(1 for a in assignments if a["truncated"])
         n_outside = sum(1 for a in assignments if a["outside_fov"])
         if log_fn:
-            log_fn(f"{len(transects)} transect(s), {len(assignments)} track(s): "
+            log_fn(f"{len(transects)} transect(s), {len(assignments)} {unit}: "
                    f"{n_assigned} assigned, {len(assignments) - n_assigned} "
                    f"not counted ({n_outside} outside every transect's field of "
                    f"view, {n_truncated} beyond the truncation distance)")
@@ -2053,7 +2663,10 @@ class SurveyAnalyticsMixin:
         tracks_csv = os.path.join(analytics_folder, "population_tracks.csv")
         with open(tracks_csv, 'w', encoding='utf-8', newline='') as f:
             writer = csv.writer(f)
-            writer.writerow(["track_id", "last_frame", "x", "y", "class_id",
+            # detection_id: the box the position is from - the animal's
+            # last one, or the box itself when the survey counts boxes.
+            writer.writerow(["track_id", "detection_id", "last_frame", "x",
+                             "y", "class_id",
                              "transect_id", "transect_name", "distance_m",
                              "nearest_distance_m", "in_frame_range",
                              "truncated", "outside_fov"])
@@ -2065,7 +2678,10 @@ class SurveyAnalyticsMixin:
                     in_range = int(rng[0] <= a["last_frame"] <= rng[1])
                 nearest = a["nearest_distance_m"]
                 writer.writerow([
-                    a["track_id"], a["last_frame"],
+                    "" if a["track_id"] is None else a["track_id"],
+                    "" if a.get("detection_id") is None
+                    else a["detection_id"],
+                    a["last_frame"],
                     round(a["x"], 3), round(a["y"], 3), a["class_id"],
                     "" if tid is None else tid,
                     "" if tid is None else names.get(tid, ""),

@@ -11,7 +11,9 @@ Features
 * Visualises the pipeline's detections and tracks (from ``bambi_{m}/*.gpkg``)
   as read-only overlays, so what is drawn is what every other tool counts.
 * Modality selector: label either on thermal or RGB frames - never mixed.
-  Label tracks are stored per modality in ``labels_{m}/labels.json``.
+  Label tracks are stored per modality: in the project's store
+  (``bambi_{m}/labels.gpkg``), which is where they are read from, and as the
+  tool's own copy in ``labels_{m}/labels.json``.
 * Key-frame based annotation: bounding boxes are only stored on key frames
   (e.g. every 10th frame); all frames in between are linearly interpolated.
 * Stop frames: a key frame can be flagged as "stop" when the animal
@@ -51,14 +53,20 @@ Features
 
 Files written (relative to *target_folder*, ``{m}`` = ``t`` / ``w``)
 --------------------------------------------------------------------
-``labels_{m}/labels.json``  - key-frame source of truth, including the custom
-    field schema (``custom_fields``) and their values (``attributes``)
+``bambi_{m}/labels.gpkg``   - the key frames as the rest of the plugin reads
+    and changes them (only when the folder has a project store); what the tool
+    loads, so a track deleted in the inspector or a species renamed in the
+    Project Schema is what the tool shows
+``labels_{m}/labels.json``  - the tool's copy of the key frames, and the one
+    place the custom field schema (``custom_fields``) is written. Loaded
+    instead of the store when it is the newer of the two - copied in from
+    elsewhere, say - and all there is on a folder without a project store
 ``labels_{m}/labels.csv``   - per-frame interpolated export
     format: ``frame,track_id,x1,y1,x2,y2,species,sex,age,occlusion,keyframe``
 
-Custom field values live in ``labels.json`` alone: the CSV export and
-``detections.txt`` keep their fixed column layouts because the rest of the
-pipeline parses them positionally.
+Custom field values are not part of the CSV export and ``detections.txt``,
+which keep their fixed column layouts because the rest of the pipeline parses
+them positionally.
 
 "Add detections to project" additionally merges the interpolated label boxes
 into ``detections_{m}/detections.txt`` in the exact format of the "Detect
@@ -100,7 +108,7 @@ from qgis.PyQt.QtWidgets import (
 # so existing imports keep working.
 # ---------------------------------------------------------------------------
 
-from .gui_utils import fit_to_screen
+from .gui_utils import ClosesOnce, fit_to_screen
 
 from .core.labelling import (  # noqa: F401 - re-exported API
     AGE_CLASSES,
@@ -126,6 +134,7 @@ from .core.labelling import (  # noqa: F401 - re-exported API
     group_track_ids,
     keyframe_window,
     load_valid_mask,
+    merge_overlap,
     merge_tracks,
     propagation_frames,
     read_custom_fields,
@@ -135,6 +144,7 @@ from .core.labelling import (  # noqa: F401 - re-exported API
     validate_custom_fields,
     write_custom_fields,
 )
+from .core import quiet
 
 #: Where the last configured field schema is remembered, so a newly labelled
 #: flight (or the other modality) starts out with the same extra fields.
@@ -861,7 +871,7 @@ class _MergeProposalsDialog(QDialog):
 # Main dialog
 # ---------------------------------------------------------------------------
 
-class LabellingToolDialog(QDialog):
+class LabellingToolDialog(ClosesOnce, QDialog):
     """Non-modal key-frame labelling tool for extracted frames."""
 
     def __init__(self, iface, dock_widget=None, parent=None):
@@ -1175,7 +1185,7 @@ class LabellingToolDialog(QDialog):
 
         # Editable only as a fallback: once the project has a 6.0 store the
         # combo becomes a closed list fed from it, because a species typed here
-        # is exactly how class ids used to become unstable (§6.8).
+        # is exactly how class ids used to become unstable.
         self.species_combo = QComboBox()
         self.species_combo.setEditable(True)
         self.species_combo.addItems(SPECIES_CLASSES)
@@ -1395,7 +1405,7 @@ class LabellingToolDialog(QDialog):
             return
 
         # With a 6.0 store the schema is project-wide, so it is edited in the
-        # one shared editor rather than in a labelling-only dialog (§5.3).
+        # one shared editor rather than in a labelling-only dialog.
         from .core import label_store
 
         if label_store.vocabulary(self._target_folder):
@@ -1459,7 +1469,7 @@ class LabellingToolDialog(QDialog):
 
         With a 6.0 store present the vocabulary is closed: the tool selects
         species and enum values, it never creates them. That is what removes
-        the last route by which a class id could become unstable (§6.8).
+        the last route by which a class id could become unstable.
         Without a store the built-in lists stay, so an un-migrated 5.x flight
         keeps working exactly as before.
         """
@@ -1498,7 +1508,7 @@ class LabellingToolDialog(QDialog):
             refill(self.occlusion_combo, list(OCCLUSION_LEVELS))
 
     def _on_manage_species(self):
-        """Open the shared Project Schema editor on its Species tab (§5.3)."""
+        """Open the shared Project Schema editor on its Species tab."""
         self._open_schema_dialog(initial_tab=0)
 
     def _open_schema_dialog(self, initial_tab: int = 0) -> bool:
@@ -1698,8 +1708,8 @@ class LabellingToolDialog(QDialog):
                         "bambi_correction_path", "")
                 if self._dem_path and self._correction_path:
                     break
-        except Exception:  # nosec B110
-            pass
+        except Exception:
+            quiet.detail("DEM and correction paths could not be taken from the project's layers")
         # Common fallbacks inside the folder
         if not self._correction_path:
             candidate = os.path.join(self._target_folder, "correction.json")
@@ -1724,8 +1734,8 @@ class LabellingToolDialog(QDialog):
             try:
                 with open(poses_path, "r", encoding="utf-8") as fh:
                     self._images = json.load(fh).get("images", [])
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem(f"The poses file {poses_path} could not be read: no frames are shown")
         if not self._images:
             QMessageBox.warning(
                 self, "BAMBI Labelling Tool",
@@ -1743,6 +1753,13 @@ class LabellingToolDialog(QDialog):
             QMessageBox.warning(
                 self, "BAMBI Labelling Tool",
                 f"Could not load existing labels:\n{exc}")
+        else:
+            # Only when labels.json and the project's store disagreed in a
+            # way the user should know about (see LabelStore.load).
+            if self._store.load_notes:
+                QMessageBox.information(
+                    self, "BAMBI Labelling Tool",
+                    "\n\n".join(self._store.load_notes))
         if not self._store.schema_defined:
             # Labels written before / without a schema: start from the fields
             # the user configured last instead of showing none.
@@ -2161,6 +2178,9 @@ class LabellingToolDialog(QDialog):
                 "Shift while clicking in the track list.")
             return
 
+        if not self._confirm_overlapping_merge(ids):
+            return
+
         listed = "\n".join(
             f"• L{tid}  [{self._track_range_text(tid)}]" for tid in ids)
         box = QMessageBox(self)
@@ -2191,6 +2211,39 @@ class LabellingToolDialog(QDialog):
         self._mark_dirty()
         self._refresh_track_list()
         self._render_frame()
+
+    def _confirm_overlapping_merge(self, ids: List[int]) -> bool:
+        """Ask before merging tracks that show a box on the same frames.
+
+        A merged track has one box per frame, so where two of the tracks
+        both have one the merge takes its key frames from both in turn.
+        That used to happen without a word: two animals merged by mistake
+        became one track jumping between them, with one animal's box gone
+        on every frame they shared.
+        """
+        tracks = [self._store.tracks[tid] for tid in ids
+                  if tid in self._store.tracks]
+        overlap = merge_overlap(tracks)
+        if not overlap["frames"]:
+            return True
+        pairs = "\n".join(
+            f"• L{one} and L{other}: {shared} frame(s)"
+            for one, other, shared in overlap["pairs"])
+        reply = QMessageBox.warning(
+            self, "Merge Tracks - the tracks overlap",
+            f"These tracks show a box on the same {overlap['frames']} "
+            f"frame(s), between frame {overlap['first']} and "
+            f"{overlap['last']}:\n\n{pairs}\n\n"
+            "A merged track has one box per frame. On those frames its key "
+            "frames are taken from the tracks in turn, and "
+            f"{overlap['boxes']} box(es) cannot be kept.\n\n"
+            "That is what you want when the tracks are the same animal "
+            "labelled twice. If they are different animals, the merged "
+            "track would jump between them - do not merge those.\n\n"
+            "Merge them anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        return reply == QMessageBox.StandardButton.Yes
 
     def _track_range_text(self, track_id: int) -> str:
         track = self._store.tracks.get(track_id) if self._store else None
@@ -2285,6 +2338,10 @@ class LabellingToolDialog(QDialog):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         groups = group_track_ids(dialog.accepted_pairs())
+        # Close on the ground is what was proposed; tracks that also show a
+        # box on the same frames may be two animals standing together.
+        groups = [group for group in groups
+                  if self._confirm_overlapping_merge(list(group))]
         if not groups:
             return
 
@@ -2346,7 +2403,7 @@ class LabellingToolDialog(QDialog):
 
         Read from the store when there is one, because its rows carry a
         ``detection_id`` - that is what lets an imported label record which
-        detection each key frame came from (§6.3). Falls back to the legacy
+        detection each key frame came from. Falls back to the legacy
         ``tracks_pixel.csv`` otherwise.
         """
         from .core import track_store
@@ -2924,10 +2981,11 @@ class LabellingToolDialog(QDialog):
         elif not checked:
             self._autosave_timer.stop()
 
-    def _autosave_now(self):
-        """Debounced autosave - silent except for the status line."""
+    def _autosave_now(self) -> bool:
+        """Debounced autosave - silent except for the status line. False
+        (and said) when the labels could not be saved."""
         if not self._dirty or self._store is None:
-            return
+            return True
         try:
             self._store.save()
         except Exception as exc:
@@ -2936,26 +2994,29 @@ class LabellingToolDialog(QDialog):
             QMessageBox.warning(
                 self, "BAMBI Labelling Tool",
                 f"Autosave failed - autosave has been disabled:\n{exc}")
-            return
+            return False
         self._dirty = False
         self._update_status()
         self.status_label.setText(
             self.status_label.text() + "   |   autosaved")
+        return True
 
-    def _on_save(self):
+    def _on_save(self) -> bool:
+        """Save the labels; False (with the reason shown) when that failed."""
         if self._store is None:
-            return
+            return True
         self._autosave_timer.stop()  # manual save supersedes a pending one
         try:
             self._store.save()
         except Exception as exc:
             QMessageBox.warning(
                 self, "BAMBI Labelling Tool", f"Could not save labels:\n{exc}")
-            return
+            return False
         self._dirty = False
         self._update_status()
         self.status_label.setText(
             f"Saved {len(self._store.tracks)} track(s) to {self._store.json_path}")
+        return True
 
     def _on_add_detections_to_project(self):
         """Merge the label boxes into the pipeline's detections.txt."""
@@ -3044,12 +3105,21 @@ class LabellingToolDialog(QDialog):
             "plugin panel to rebuild the QGIS layers from the labels.")
 
     def _maybe_save_dirty(self) -> bool:
-        """Ask the user about unsaved changes. Returns False on cancel."""
+        """Settle unsaved changes before something that would lose them -
+        closing, loading another folder, switching the camera.
+
+        Returns False when the user cancels, **and when the labels could
+        not be saved**: the reason has just been shown, and the tool stays
+        as it is so they can be saved once the cause is gone (or discarded
+        on purpose). A failed save used to count as settled: the message
+        "Could not save labels" was followed by the window closing on them.
+        """
         if self._dirty and self._store is not None \
                 and self.autosave_check.isChecked():
             # Autosave mode: flush pending changes without prompting.
             self._autosave_timer.stop()
-            self._autosave_now()
+            if not self._autosave_now():
+                return False
         if not self._dirty or self._store is None:
             return True
         reply = QMessageBox.question(
@@ -3060,7 +3130,8 @@ class LabellingToolDialog(QDialog):
         if reply == QMessageBox.StandardButton.Cancel:
             return False
         if reply == QMessageBox.StandardButton.Save:
-            self._on_save()
+            if not self._on_save():
+                return False
         else:
             # Discard: restore the on-disk state so the in-memory store does
             # not silently keep (and later save) the discarded changes.
@@ -3077,8 +3148,5 @@ class LabellingToolDialog(QDialog):
             self._render_frame()
         return True
 
-    def closeEvent(self, event):
-        if not self._maybe_save_dirty():
-            event.ignore()
-            return
-        super().closeEvent(event)
+    def _before_closing(self) -> bool:
+        return self._maybe_save_dirty()

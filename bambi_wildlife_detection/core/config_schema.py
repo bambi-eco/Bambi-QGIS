@@ -27,9 +27,9 @@ Storage kinds (matching the pre-refactor QgsProject entry usage):
 ``bool``
     ``writeEntryBool`` / ``readBoolEntry`` with a typed default.
 
-``Correction/AdditionalCorrections`` (a JSON list) is intentionally not in
-the table - it is bound to a list widget, not a value widget. Credentials
-(the Hugging Face token, the Roboflow key) are never saved here.
+Structured settings - the frame-range corrections, the thermal curve, the
+classifier mapping - are in the table too, through the ``json`` role.
+Credentials (the Hugging Face token, the Roboflow key) are never saved here.
 """
 
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
@@ -58,11 +58,11 @@ KINDS = frozenset({"str", "bool01", "int_str", "double", "int_double", "bool"})
 #                      load = findData, the first item when not found
 #   json               a plain dock attribute holding a dict/list, serialised
 #                      to a ``str`` entry. For structured settings bound to a
-#                      table or dialog rather than to one value widget - the
-#                      classifier mapping is the first of these. Earlier cases
-#                      (``Correction/AdditionalCorrections``,
-#                      ``Input/ThermalVisCurve``) predate the role and are
-#                      still saved by hand; this exists so the next one is not.
+#                      table or dialog rather than to one value widget:
+#                      the classifier mapping, the frame-range corrections,
+#                      the thermal curve. The attribute may be a property, so
+#                      a setting that is not a dict or list in memory (the
+#                      curve) converts itself on the way in and out.
 ROLES = frozenset({
     "line", "crs", "text", "check", "spin",
     "combo_text", "combo_text_editable", "combo_index", "combo_data", "json",
@@ -120,6 +120,11 @@ CONFIG_ENTRIES: List[ConfigEntry] = [
     # 9.0.0: frozen thermal frames are kept and marked "duplicated"
     # (core.poses). On by default, also for projects saved before it existed.
     ConfigEntry("Extraction/FlagDuplicates", "bool", True),
+    # Headings are measured from true north; the map's north differs by the
+    # grid convergence (core.grid_north). On by default, also for projects
+    # saved before it existed: it acts when frames are extracted, and frames
+    # extracted before keep their headings.
+    ConfigEntry("Extraction/GridConvergence", "bool", True),
     # ===== Common Inputs =====
     ConfigEntry("Input/AirdataPath", "str"),
     ConfigEntry("Input/DemPath", "str"),
@@ -130,8 +135,9 @@ CONFIG_ENTRIES: List[ConfigEntry] = [
     ConfigEntry("Input/CorrectionPath", "str"),
     ConfigEntry("Input/TargetFolder", "str"),
     ConfigEntry("Input/TargetCrs", "str"),
-    # Legacy text outputs alongside the 6.0 store; see
-    # EXCHANGE_FORMAT_PLAN.md §9. On by default for 6.x.
+    # The text outputs of 5.x (detections.txt, tracks.csv, ...) written
+    # alongside the store, for scripts that still read them. Nothing in the
+    # plugin reads them any more. On by default.
     ConfigEntry("Input/WriteLegacyTextOutputs", "bool", True),
     # ===== Detection Settings =====
     ConfigEntry("Detection/ThermalModelPath", "str"),
@@ -143,6 +149,8 @@ CONFIG_ENTRIES: List[ConfigEntry] = [
     ConfigEntry("Detection/SampleRate", "int_double", 1),
     # ===== TRex Settings =====
     ConfigEntry("TRex/NpzDir", "str"),
+    # what a custom importer reads (core.custom_models, kind "importer")
+    ConfigEntry("Import/Source", "str"),
     ConfigEntry("TRex/AlreadyUndistorted", "bool", False),
     # ===== Correction Settings =====
     ConfigEntry("Correction/RotationUnit", "int_double", 0),
@@ -159,7 +167,7 @@ CONFIG_ENTRIES: List[ConfigEntry] = [
     ConfigEntry("Tracking/TrackerParams", "str"),
     ConfigEntry("Tracking/IouThreshold", "double", 0.3),
     ConfigEntry("Tracking/MaxAge", "int_double", -1),
-    ConfigEntry("Tracking/MaxCenterDist", "double", 0.2),
+    ConfigEntry("Tracking/MaxCenterDist", "double", 2.0),
     ConfigEntry("Tracking/TrackerMode", "int_double", 1),
     ConfigEntry("Tracking/ClassAware", "bool", True),
     ConfigEntry("Tracking/Interpolate", "bool", True),
@@ -207,7 +215,11 @@ CONFIG_ENTRIES: List[ConfigEntry] = [
     ConfigEntry("Classification/BatchSize", "int_double", 16),
     ConfigEntry("Classification/Fp16", "bool", True),
     ConfigEntry("Classification/Projection", "int_double", 0),
-    ConfigEntry("Classification/CropPadding", "double", 0.10),
+    # 0.25 is what the form shows and what the published classifiers were
+    # trained with (core.classification.CropConfig). It was 0.10 here, so a
+    # flight whose store had no value - every flight added with "default
+    # configuration" - was embedded with crops the classifiers do not know.
+    ConfigEntry("Classification/CropPadding", "double", 0.25),
     ConfigEntry("Classification/CropSize", "int_double", 224),
     ConfigEntry("Classification/Letterbox", "bool", True),
     ConfigEntry("Classification/FrameSelection", "int_double", 0),
@@ -250,6 +262,22 @@ CONFIG_ENTRIES: List[ConfigEntry] = [
     ConfigEntry("FlightRoute/TimeMarkerTypeIndex", "int_double", 0),
     ConfigEntry("FlightRoute/IncludeTimeStart", "bool", False),
     ConfigEntry("FlightRoute/CameraComboIndex", "int_double", 0),
+    # ===== Environmental context (core.environment) =====
+    ConfigEntry("Environment/WindowDays", "int_double", 10),
+    ConfigEntry("Environment/MinClearPercent", "int_double", 80),
+    ConfigEntry("Environment/BufferMetres", "int_double", 200),
+    ConfigEntry("Environment/IncludeSurveyArea", "bool", True),
+    ConfigEntry("Environment/SamplingRadius", "double", 30.0),
+    # ===== Map symbols of detections and tracks (core.map_symbols) =====
+    ConfigEntry("Display/PinsEnabled", "bool", True),
+    ConfigEntry("Display/PinScale", "int_double", 500),
+    # ===== Structured settings that used to be saved by hand =====
+    # Last, as when they were loaded by hand: the list of corrections is drawn
+    # in the rotation unit, which has to be loaded first. They were written
+    # to the QGIS project but read from the flight's store, so a load always
+    # came back empty - which is what being in this table prevents.
+    ConfigEntry("Correction/AdditionalCorrections", "str"),
+    ConfigEntry("Input/ThermalVisCurve", "str"),
 ]
 
 CONFIG_KEYS = [entry.key for entry in CONFIG_ENTRIES]
@@ -297,6 +325,7 @@ WIDGET_BINDINGS: Dict[str, Tuple[str, str]] = {
     "Extraction/AirdataPaddingSeconds": ("airdata_padding_spin", "spin"),
     "Extraction/AirdataPaddingAuto": ("airdata_padding_auto_check", "check"),
     "Extraction/FlagDuplicates": ("flag_duplicates_check", "check"),
+    "Extraction/GridConvergence": ("grid_convergence_check", "check"),
     "Input/AirdataPath": ("airdata_path_edit", "line"),
     "Input/DemPath": ("dem_path_edit", "line"),
     "Input/DemMetadataPath": ("dem_metadata_path_edit", "line"),
@@ -316,6 +345,7 @@ WIDGET_BINDINGS: Dict[str, Tuple[str, str]] = {
     "Detection/SampleRate": ("detect_sample_rate_spin", "spin"),
     "TRex/NpzDir": ("trex_npz_dir_edit", "line"),
     "TRex/AlreadyUndistorted": ("trex_undistorted_check", "check"),
+    "Import/Source": ("custom_import_source_edit", "line"),
     "Correction/RotationUnit": ("rotation_unit_combo", "combo_index"),
     "Correction/TransX": ("trans_x_spin", "spin"),
     "Correction/TransY": ("trans_y_spin", "spin"),
@@ -399,6 +429,16 @@ WIDGET_BINDINGS: Dict[str, Tuple[str, str]] = {
     "FlightRoute/TimeMarkerTypeIndex": ("time_marker_type_combo", "combo_index"),
     "FlightRoute/IncludeTimeStart": ("time_marker_include_start_check", "check"),
     "FlightRoute/CameraComboIndex": ("flight_route_camera_combo", "combo_index"),
+    "Environment/WindowDays": ("environment_window_spin", "spin"),
+    "Environment/MinClearPercent": ("environment_clear_spin", "spin"),
+    "Environment/BufferMetres": ("environment_buffer_spin", "spin"),
+    "Environment/IncludeSurveyArea": ("environment_area_check", "check"),
+    "Environment/SamplingRadius": ("habitat_radius_spin", "spin"),
+    "Display/PinsEnabled": ("map_pins_check", "check"),
+    "Display/PinScale": ("map_pin_scale_spin", "spin"),
+    "Correction/AdditionalCorrections": (
+        "_stored_additional_corrections", "json"),
+    "Input/ThermalVisCurve": ("_stored_thermal_vis_curve", "json"),
 }
 
 

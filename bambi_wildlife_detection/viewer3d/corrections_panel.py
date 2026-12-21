@@ -20,6 +20,7 @@ from ..core import flight_corrections as fc
 from ..core import flight_viewer as fv
 from ..core import flight_viewer_geometry as geo
 from .qt import QtCore, QtWidgets, Signal
+from ..core import quiet
 
 
 class RefineWorker(QtCore.QThread):
@@ -44,13 +45,27 @@ class RefineWorker(QtCore.QThread):
             self.failed.emit(f"{exc}\n{traceback.format_exc(limit=4)}")
 
     def _search(self):
+        from ..core.render_context import make_render_context
+        from ..core.render_resources import release_context, release_renderer
+
+        # Every search has a context of its own, and its renderers: both
+        # are given back when it ends, however it ends. They used to stay
+        # for as long as QGIS ran - one set per search.
+        ctx = make_render_context()
+        renderers = []
+        try:
+            return self._search_on(ctx, renderers)
+        finally:
+            for renderer in renderers:
+                release_renderer(renderer)
+            release_context(ctx)
+
+    def _search_on(self, ctx, renderers):
         import cv2
         from alfspy.core.rendering import CtxShot, MeshData, Renderer, Resolution
         from alfspy.core.util.image import to_rgba_f4
-        from ..core.render_context import make_render_context
 
         job = self.job
-        ctx = make_render_context()
         images, aspect = job["images"], job["aspect"]
         base, entry = job["correction"], job["entry"]
 
@@ -66,7 +81,6 @@ class RefineWorker(QtCore.QThread):
         mesh = MeshData(np.asarray(job["dem"].vertices, np.float32),
                         np.asarray(job["dem"].faces, np.uint32))
 
-        renderers = []
         for frames, (lo, hi) in zip(job["windows"], job["extents"]):
             size = np.asarray(hi) - np.asarray(lo)
             res = geo.scaled_size(int(size[0] * 1000), int(size[1] * 1000),
@@ -83,11 +97,21 @@ class RefineWorker(QtCore.QThread):
                 from alfspy.core.rendering import TextureData
                 mask = TextureData(to_rgba_f4(mimg))
 
+        # How an integral is scored, and several of them together: the
+        # variance of the Laplacian over all of it, averaged - unless the
+        # job brings a scorer of its own (core.sharpness_metrics.Scorer:
+        # the Correction Wizard scores the animals' regions, each against
+        # its own start).
+        scorer = job.get("scorer")
+        latest = {}
+
         def objective(x):
             t, r = fc.from_vector(x)
             corr = fc.set_entry(base, entry, t, r)
             scores = []
-            for frames, renderer in zip(job["windows"], renderers):
+            per_window = [float("nan")] * len(job["windows"])
+            for number, (frames, renderer) in enumerate(
+                    zip(job["windows"], renderers)):
                 shots = []
                 for i in frames:
                     if i not in pixels:
@@ -101,14 +125,21 @@ class RefineWorker(QtCore.QThread):
                     continue
                 res = renderer.render_integral_raw(shots, release_shots=True,
                                                    mask=mask)
-                s = fc.sharpness(fv.integral_to_rgba(res.accum, res.coverage, 2))
+                rgba = fv.integral_to_rgba(res.accum, res.coverage, 2)
+                s = fc.sharpness(rgba) if scorer is None else \
+                    scorer.window_score(number, rgba)
+                per_window[number] = float(s)
                 if np.isfinite(s):
                     scores.append(s)
+            latest["windows"] = per_window
+            if scorer is not None:
+                return -scorer(per_window)
             return -float(np.mean(scores)) if scores else 0.0
 
         t0, r0 = fc.get_entry(base, entry)
         x0 = fc.to_vector(t0, r0)
         start = objective(x0)
+        start_windows = list(latest.get("windows") or [])
 
         def report(x, value, evals):
             self.progress.emit(dict(vector=x, score=-value, evals=evals))
@@ -117,8 +148,11 @@ class RefineWorker(QtCore.QThread):
             objective, x0, job["steps"], active=job["active"],
             max_evals=job["max_evals"], callback=report,
             should_stop=lambda: self._stop)
+        objective(x)                     # the windows' scores at the best
         return dict(vector=x, score=-best, start_score=-start, evals=evals,
-                    entry=entry, stopped=self._stop)
+                    entry=entry, stopped=self._stop,
+                    start_windows=start_windows,
+                    windows=list(latest.get("windows") or []))
 
 
 class CorrectionsPanel(QtWidgets.QWidget):
@@ -518,8 +552,8 @@ class CorrectionsPanel(QtWidgets.QWidget):
         if dock is not None and hasattr(dock, "load_correction_values"):
             try:
                 dock.load_correction_values(path)
-            except Exception:  # nosec B110
-                pass
+            except Exception:
+                quiet.problem("The main panel could not take over the saved correction values")
         msg = f"Saved {path}"
         if backup:
             msg += f" (backup: {backup})"

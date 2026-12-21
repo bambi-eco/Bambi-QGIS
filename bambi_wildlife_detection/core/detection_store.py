@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Writing detections into the 6.0 store (EXCHANGE_FORMAT_PLAN.md §3.1, §4).
+"""Writing detections into the 6.0 store.
 
 Every producer of detections - the detector, the TRex importer, the labelling
 tool - goes through :func:`record_detections`, which is what makes the
-per-source generation model of §4.1 hold:
+per-source generation model hold:
 
 * a producer owns a ``detection_sources`` row and may only delete or re-mint
   rows carrying its ``source_id``;
@@ -27,6 +27,8 @@ from . import store
 #: Producer kinds that own detections.
 DETECTOR = "detector"
 TREX = "trex"
+#: Boxes read by a custom importer (core.custom_models, kind "importer").
+IMPORT = "import"
 MANUAL = "manual"
 
 
@@ -70,8 +72,13 @@ def record_detections(target_folder: str, modality: str,
     Each row needs ``frame``, ``x1``, ``y1``, ``x2``, ``y2`` and may carry
     ``confidence``, ``source_class`` and ``attributes`` (a JSON string).
 
-    Only this producer's rows are removed - a re-run of the detector never
-    disturbs manually labelled or TRex-imported detections sharing the table.
+    Only this *kind* of producer's rows are removed - a re-run of the
+    detector never disturbs manually labelled or TRex-imported detections
+    sharing the table. But every row of the kind goes, whichever *model*
+    wrote it: a source is kept per model, and removing only the rows of the
+    model that runs now left those of the previous one in place. Detecting
+    again with another weights file (or after the rows were adopted from
+    ``detections.txt``, or migrated) then doubled every animal.
 
     Returns ``{"written": n, "replaced": m, "generation": g}``.
     """
@@ -82,6 +89,8 @@ def record_detections(target_folder: str, modality: str,
     try:
         with store.transaction(project):
             source_id = ensure_source(project, kind, model, version, config_hash)
+        of_kind = [int(row["source_id"]) for row in project.execute(
+            "SELECT source_id FROM detection_sources WHERE kind = ?", (kind,))]
         species = {
             str(row["source_class"]): store.resolve_species(
                 project, source_id, str(row["source_class"]))
@@ -94,9 +103,13 @@ def record_detections(target_folder: str, modality: str,
             store.DETECTIONS, modality)
         try:
             with store.transaction(conn):
-                cur = conn.execute(
-                    "DELETE FROM detections WHERE source_id = ?", (source_id,))
-                replaced = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                replaced = 0
+                for earlier in of_kind:
+                    cur = conn.execute(
+                        "DELETE FROM detections WHERE source_id = ?",
+                        (earlier,))
+                    if cur.rowcount and cur.rowcount > 0:
+                        replaced += cur.rowcount
                 conn.executemany(
                     "INSERT INTO detections (frame, x1, y1, x2, y2, confidence, "
                     "species_id, source_id, source_class, attributes) "
@@ -125,6 +138,33 @@ def record_detections(target_folder: str, modality: str,
         log_fn(f"Store: wrote {len(rows)} detection(s) for source '{kind}' "
                f"(generation {generation}{replaced_note})")
     return {"written": len(rows), "replaced": replaced, "generation": generation}
+
+
+def detection_ids(target_folder: str, modality: str, kind: str) -> List[int]:
+    """The ids of *kind*'s detections of one camera, in the order they were
+    handed out - which is the order :func:`record_detections` was given the
+    rows in. An import that knows more about its rows than the store keeps
+    (the tracklet each belongs to) finds them again this way."""
+    project_path = store.project_path(target_folder)
+    path = store.stage_path(target_folder, store.DETECTIONS, modality)
+    if not (os.path.isfile(project_path) and os.path.isfile(path)):
+        return []
+    project = store.open_store(project_path, store.PROJECT)
+    try:
+        sources = [int(row["source_id"]) for row in project.execute(
+            "SELECT source_id FROM detection_sources WHERE kind = ?", (kind,))]
+    finally:
+        project.close()
+    if not sources:
+        return []
+    conn = store.open_store(path, store.DETECTIONS, modality)
+    try:
+        marks = ", ".join("?" for _ in sources)
+        return [int(row["detection_id"]) for row in conn.execute(
+            "SELECT detection_id FROM detections "  # nosec B608 - "?" marks
+            f"WHERE source_id IN ({marks}) ORDER BY detection_id", sources)]
+    finally:
+        conn.close()
 
 
 def detection_counts(target_folder: str, modality: str) -> Dict[str, int]:
@@ -239,7 +279,7 @@ def compare_with_legacy_text(target_folder: str, modality: str,
     """Check the store against the legacy text file for one producer.
 
     Returns ``None`` when they agree, otherwise a description of the first
-    disagreement. This is the dual-write parity gate of §10 Phase 2 - the
+    disagreement. This is the dual-write parity check - the
     strongest safety net available while both paths coexist, and it costs
     almost nothing to run.
     """

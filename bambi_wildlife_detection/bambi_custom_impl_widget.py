@@ -141,9 +141,9 @@ def describe(spec: dict, kind: str, camera: str = "", task: str = "",
     if os.path.isfile(path):
         present, missing = custom_models.check_requirements(path)
         if present or missing:
-            status("Required packages: " + ", ".join(
-                [f"{name} - found" for name in present]
-                + [f"{name} - MISSING" for name in missing]))
+            found = [f"{name} - found" for name in present]
+            found.extend(f"{name} - MISSING" for name in missing)
+            status("Required packages: " + ", ".join(found))
         else:
             status("Required packages: none declared in the file "
                    "(REQUIRES = [...]), so they show up on import.")
@@ -165,16 +165,34 @@ def describe(spec: dict, kind: str, camera: str = "", task: str = "",
         if impl.class_names:
             lines.append(f"Classes: {', '.join(impl.class_names)}")
         if kind == custom_models.CLASSIFIER:
-            lines.append(f"Reads {impl.input}, decides per {impl.level}"
-                         + (f" (crops of {impl.crop_size} px)"
-                            if impl.input == custom_models.INPUT_CROPS
-                            else ""))
+            crops = (f" (crops of {impl.crop_size} px)"
+                     if impl.input == custom_models.INPUT_CROPS else "")
+            lines.append(
+                f"Reads {impl.input}, decides per {impl.level}{crops}")
         elif kind == custom_models.TRACKER:
             lines.append("Called frame by frame (update)" if impl.online
                          else "Called once with the whole flight (run)")
             lines.append(f"Works in {impl.space} space; interpolation of "
                          "gaps " + ("applicable" if impl.interpolate
                                     else "not applicable"))
+        elif kind == custom_models.EXPORTER:
+            lines.append("Writes detections, tracks and segmentation "
+                         "masks into the folder it is given")
+        elif kind == custom_models.IMPORTER:
+            where = ("raw video (undistorted on import)"
+                     if impl.import_space == custom_models.IMPORT_RAW
+                     else "extracted frames")
+            lines.append(f"Its boxes are in the pixels of the {where}")
+        elif kind == custom_models.EMBEDDER:
+            import numpy as np
+            status("Test run on two black crops...")
+            size = custom_models.DEFAULT_CROP_SIZE
+            vectors = impl.embed(
+                [np.zeros((size, size, 3), np.uint8) for _ in range(2)])
+            lines.append(f"Test run on two black crops: {vectors.shape[1]}"
+                         "-d vectors")
+            if impl.batch_size:
+                lines.append(f"Takes {impl.batch_size} crop(s) at once")
         elif kind == custom_models.DETECTOR:
             import numpy as np
             status("Test run on an empty image...")
@@ -190,12 +208,6 @@ def describe(spec: dict, kind: str, camera: str = "", task: str = "",
 # ---------------------------------------------------------------------------
 # Running user code off the GUI thread
 # ---------------------------------------------------------------------------
-
-#: Workers still running after the user stopped waiting for them. A thread
-#: inside somebody's setup() cannot be killed safely, so it is left to
-#: finish - and kept here so it is not destroyed while it runs.
-_ABANDONED = []
-
 
 class _Worker(QThread):
     """Runs ``fn(status)`` in the background.
@@ -233,15 +245,17 @@ def _failure(exc: Exception):
 
 
 def _abandon(worker):
+    """Stop waiting for *worker*. A thread inside somebody's setup() cannot
+    be killed safely, so it is left to finish."""
     for signal in (worker.status, worker.succeeded, worker.failed):
         try:
             signal.disconnect()
         except (TypeError, RuntimeError):
             pass
-    if worker.isRunning():
-        _ABANDONED.append(worker)
-        worker.finished.connect(lambda w=worker: w in _ABANDONED
-                                and _ABANDONED.remove(w))
+    # Kept alive until it has ended (gui_utils.let_thread_finish): a thread
+    # object must not be destroyed while its thread runs.
+    from .gui_utils import let_thread_finish
+    let_thread_finish(worker)
 
 
 def run_with_feedback(parent, title: str, fn):
@@ -297,7 +311,8 @@ class CustomImplementationBox(QGroupBox):
         self.enable_check = QCheckBox("Use a custom implementation")
         self.enable_check.setToolTip(
             "Replace the built-in method of this stage by a class from "
-            "your own .py file (see \"Download sample implementations\").")
+            "your own .py file (see \"Download sample implementations\" "
+            "under Configuration - Project).")
         self.enable_check.setVisible(checkable)
         self.enable_check.setChecked(not checkable)
         layout.addWidget(self.enable_check)
@@ -585,11 +600,11 @@ def download_samples(parent) -> list:
     written = custom_models.copy_samples(folder)
     names = custom_models.sample_files()
     skipped = len(names) - len(written)
+    kept = (f"\n\n{skipped} already existed there and were left as they are."
+            if skipped else "")
     QMessageBox.information(
         parent, "Sample implementations",
-        f"{len(written)} sample file(s) written to\n{folder}"
-        + (f"\n\n{skipped} already existed there and were left as they are."
-           if skipped else "")
-        + "\n\nEach file explains the interface at its top. Copy one, "
-          "adapt it and select it with \"Use a custom implementation\".")
+        f"{len(written)} sample file(s) written to\n{folder}{kept}"
+        "\n\nEach file explains the interface at its top. Copy one, "
+        "adapt it and select it with \"Use a custom implementation\".")
     return written

@@ -34,8 +34,10 @@ from qgis.PyQt.QtWidgets import (
 from qgis.PyQt.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QFont
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 
+from .gui_utils import ClosesOnce
 
-class FeatureViewerDialog(QDialog):
+
+class FeatureViewerDialog(ClosesOnce, QDialog):
     """
     Singleton non-modal dialog showing a frame image with bounding boxes.
 
@@ -91,9 +93,21 @@ class FeatureViewerDialog(QDialog):
 
     @classmethod
     def get_instance(cls, parent=None):
-        """Return the singleton instance, creating it if necessary."""
+        """Return the singleton instance, creating it if necessary.
+
+        The inspector is a child of the window it is first asked for in, so
+        Qt deletes it together with that window. It is then forgotten here,
+        and the next one to ask gets a new one instead of the dead one.
+        """
         if cls._instance is None:
-            cls._instance = cls(parent)
+            viewer = cls(parent)
+
+            def forget(*_args):
+                if cls._instance is viewer:
+                    cls._instance = None
+
+            viewer.destroyed.connect(forget)
+            cls._instance = viewer
         return cls._instance
 
     # ------------------------------------------------------------------
@@ -506,10 +520,18 @@ class FeatureViewerDialog(QDialog):
         self._projection_worker.start()
 
     def _stop_projection_worker(self):
-        if self._projection_worker is not None and self._projection_worker.isRunning():
-            self._projection_worker.quit()
-            self._projection_worker.wait(3000)
-        self._projection_worker = None
+        worker, self._projection_worker = self._projection_worker, None
+        if worker is None:
+            return
+        for signal in (worker.progress, worker.finished, worker.error):
+            try:
+                signal.disconnect()
+            except (TypeError, RuntimeError):  # nosec B110
+                pass
+        # The projection cannot be interrupted; a thread still at it after
+        # the wait ends by itself instead of being destroyed.
+        from .gui_utils import let_thread_finish
+        let_thread_finish(worker, wait_ms=3000)
 
     def _on_proj_progress(self, value: int):
         self.proj_progress.setValue(value)
@@ -1083,6 +1105,5 @@ class FeatureViewerDialog(QDialog):
         super().resizeEvent(event)
         self._render_current_frame()
 
-    def closeEvent(self, event):
+    def _when_closed(self):
         self._stop_projection_worker()
-        super().closeEvent(event)

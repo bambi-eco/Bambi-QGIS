@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""The flight selector and flight-scoped configuration (§10.2).
+"""The flight selector and flight-scoped configuration.
 
 The headless rules live in ``tests/test_flights.py``; what needs a real QGIS is
 the wiring - that switching flights swaps the whole form, that configuration
@@ -80,7 +80,8 @@ def test_the_first_flight_is_named_by_the_user(dock, monkeypatch, two_flights):
 
 
 def test_the_name_field_names_the_first_flight(dock, monkeypatch, two_flights):
-    """A name typed on the Input tab is used; nothing is asked."""
+    """A name typed on the Input tab is used; nothing is asked - and the
+    flight is there once it is added, not as soon as it has a folder."""
     a, _b = two_flights
     asked = []
     monkeypatch.setattr(type(dock), "_prompt_flight_name",
@@ -88,6 +89,11 @@ def test_the_name_field_names_the_first_flight(dock, monkeypatch, two_flights):
     dock.flight_name_edit.setText("Typed Name")
     dock.target_folder_edit.setText(a)
     dock._on_target_folder_changed()
+    assert dock._flights() == []
+    dock.target_crs_edit.setText("EPSG:32632")
+    dock.add_flight()
+    assert dock.target_crs_edit.text() == "EPSG:32632"
+    assert dock._active_flight()["target_folder"] == a
     assert dock._active_flight()["name"] == "Typed Name"
     assert asked == []
 
@@ -163,6 +169,146 @@ def test_plus_adds_a_second_flight_without_a_folder(dock, quiet, monkeypatch,
     assert dock.target_folder_edit.text() == ""
 
 
+# ---------------------------------------------------------------------------
+# Name, target folder, CRS - then "+"
+# ---------------------------------------------------------------------------
+
+def _meadow_and_a_draft(dock, two_flights, crs="EPSG:32632"):
+    """The flight 'meadow' is active; 'Forest' is typed in, not added."""
+    a, b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    dock.flight_name_edit.setText("Forest")
+    assert dock.target_folder_edit.text() == ""
+    dock.target_folder_edit.setText(b)
+    dock._on_target_folder_changed()
+    dock.target_crs_edit.setText(crs)
+    return a, b
+
+
+@pytest.mark.parametrize("copy_configuration", [True, False])
+def test_plus_adds_the_flight_with_its_folder_and_crs(
+        dock, quiet, monkeypatch, two_flights, copy_configuration):
+    a, b = _meadow_and_a_draft(dock, two_flights)
+    monkeypatch.setattr(type(dock), "_ask_new_flight_configuration",
+                        lambda self: copy_configuration)
+    dock.flight_add_btn.click()
+
+    assert dock._flights() == [{"name": "meadow", "target_folder": a},
+                               {"name": "Forest", "target_folder": b}]
+    assert dock._active_flight()["name"] == "Forest"
+    assert dock.target_folder_edit.text() == b
+    assert dock.target_crs_edit.text() == "EPSG:32632"
+    assert dock.flight_name_edit.text() == ""
+    assert flights.load_config(b)["Input/TargetCrs"] == "EPSG:32632"
+    # the flight that was left keeps its own
+    assert flights.load_config(a)["Input/TargetCrs"] == "EPSG:32633"
+    assert flights.load_config(a)["Input/TargetFolder"] == a
+
+
+def test_entering_a_new_flight_leaves_the_active_one_alone(
+        dock, quiet, two_flights):
+    a, b = _meadow_and_a_draft(dock, two_flights)
+
+    assert dock._flights() == [{"name": "meadow", "target_folder": a}]
+    assert dock.get_config()["target_folder"] == a
+    assert dock.get_config()["target_epsg"] == 32633
+    dock.save_config_to_project()                   # saving the QGIS project
+    assert flights.load_config(a)["Input/TargetCrs"] == "EPSG:32633"
+    assert not flights.has_config(b)
+    # no step runs on a flight that is half entered
+    assert dock.validate_inputs([]) is False
+    assert quiet["info"]
+
+
+def test_what_belongs_to_the_active_flight_is_locked_meanwhile(
+        dock, quiet, two_flights):
+    _meadow_and_a_draft(dock, two_flights)
+    tabs = dock.main_tabs
+    assert [tabs.isTabEnabled(i) for i in range(tabs.count())] == \
+        [True] + [False] * (tabs.count() - 1)
+    assert not dock.thermal_video_paths_edit.isEnabled()
+    assert dock.flight_add_btn.isEnabled()
+    assert "Forest" in dock.flight_draft_label.text()
+    assert "meadow" in dock.flight_draft_label.text()
+
+    dock.flight_name_edit.clear()
+    assert all(tabs.isTabEnabled(i) for i in range(tabs.count()))
+    assert dock.thermal_video_paths_edit.isEnabled()
+    assert dock.flight_draft_label.text() == ""
+
+
+def test_clearing_the_name_goes_back_to_the_active_flight(
+        dock, quiet, two_flights):
+    a, _b = _meadow_and_a_draft(dock, two_flights)
+    dock.flight_name_edit.clear()
+    assert dock.target_folder_edit.text() == a
+    assert dock.target_crs_edit.text() == "EPSG:32633"
+
+
+def test_cancelling_keeps_what_was_entered(dock, quiet, monkeypatch,
+                                           two_flights):
+    _a, b = _meadow_and_a_draft(dock, two_flights)
+    monkeypatch.setattr(type(dock), "_ask_new_flight_configuration",
+                        lambda self: None)
+    dock.add_flight()
+    assert len(dock._flights()) == 1
+    assert dock.flight_name_edit.text() == "Forest"
+    assert dock.target_folder_edit.text() == b
+
+
+def test_a_used_folder_is_refused_as_it_is_entered(dock, quiet, two_flights):
+    a, _b = _meadow_and_a_draft(dock, two_flights)
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    assert quiet["warn"]
+    assert dock.target_folder_edit.text() == ""
+    assert dock.flight_name_edit.text() == "Forest"
+
+
+def test_plus_takes_a_processed_folder_with_its_configuration(
+        dock, quiet, two_flights):
+    _a, b = two_flights
+    flights.save_config(b, {"Detection/Confidence": "0.42",
+                            "Input/TargetCrs": "EPSG:32631"})
+    _meadow_and_a_draft(dock, two_flights)
+    dock.add_flight()
+    assert dock._active_flight() == {"name": "Forest", "target_folder": b}
+    assert dock.confidence_spin.value() == pytest.approx(0.42)
+    assert dock.target_crs_edit.text() == "EPSG:32631"
+
+
+def test_switching_flights_drops_the_half_entered_one(
+        dock, quiet, monkeypatch, two_flights, tmp_path):
+    a, b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    _add(dock, monkeypatch, b, "Forest")
+    dock.flight_name_edit.setText("Lake")
+    dock.target_folder_edit.setText(str(tmp_path / "lake"))
+
+    dock.flight_combo.setCurrentIndex(0)
+
+    assert dock.flight_name_edit.text() == ""
+    assert dock.target_folder_edit.text() == a
+    assert flights.load_config(b)["Input/TargetFolder"] == b
+
+
+def test_a_new_project_drops_the_half_entered_flight(dock, quiet, two_flights):
+    _meadow_and_a_draft(dock, two_flights)
+    QgsProject.instance().clear()
+    assert dock.flight_name_edit.text() == ""
+    assert dock.target_folder_edit.text() == ""
+    assert dock.thermal_video_paths_edit.isEnabled()
+
+
+def test_enter_in_the_name_field_does_not_add_without_a_folder(
+        dock, quiet, two_flights):
+    dock.flight_name_edit.setText("Forest")
+    dock.flight_name_edit.returnPressed.emit()
+    assert dock._flights() == []
+
+
 def test_a_name_must_be_unique(dock, quiet, monkeypatch, two_flights):
     a, _b = two_flights
     dock.target_folder_edit.setText(a)
@@ -220,7 +366,8 @@ def test_a_processed_folder_is_adopted_from_the_target_folder_field(
     _add_named(dock, monkeypatch, "Forest")
     seen = []
     monkeypatch.setattr(type(dock), "_confirm_existing_flight",
-                        lambda self, folder, existing: seen.append(folder) or True)
+                        lambda self, folder, existing, leaving="":
+                        seen.append(folder) or True)
 
     dock.target_folder_edit.setText(b)
     dock._on_target_folder_changed()
@@ -238,7 +385,7 @@ def test_declining_a_processed_folder_leaves_the_flight_without_one(
     dock._on_target_folder_changed()
     _add_named(dock, monkeypatch, "Forest")
     monkeypatch.setattr(type(dock), "_confirm_existing_flight",
-                        lambda self, folder, existing: False)
+                        lambda self, folder, existing, leaving="": False)
 
     dock.target_folder_edit.setText(b)
     dock._on_target_folder_changed()
@@ -335,7 +482,7 @@ def test_switching_flights_swaps_the_configuration(dock, quiet, monkeypatch,
 
 
 def test_configuration_lands_in_the_flights_own_store(dock, two_flights):
-    """The folder becomes self-describing (§10.2)."""
+    """The folder becomes self-describing."""
     a, _b = two_flights
     dock.target_folder_edit.setText(a)
     dock._on_target_folder_changed()
@@ -354,13 +501,13 @@ def test_switching_is_blocked_while_a_step_runs(dock, quiet, monkeypatch,
     dock._on_target_folder_changed()
     _add(dock, monkeypatch, b, "Forest")
 
-    dock.current_worker = object()
+    dock.worker = object()
     try:
         dock.flight_combo.setCurrentIndex(0)
         assert dock._active_flight()["name"] == "Forest"   # unchanged
         assert quiet["info"]
     finally:
-        dock.current_worker = None
+        dock.worker = None
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +529,7 @@ def test_layer_groups_nest_under_the_flight(dock, two_flights):
 
 def test_renaming_a_flight_renames_its_group(dock, quiet, monkeypatch,
                                              two_flights):
-    """A stale group per rename would accumulate quickly (§10.2)."""
+    """A stale group per rename would accumulate quickly."""
     a, _b = two_flights
     dock.target_folder_edit.setText(a)
     dock._on_target_folder_changed()
@@ -445,7 +592,7 @@ def test_renaming_onto_an_existing_name_is_refused(dock, quiet, monkeypatch,
 
 def test_a_new_flight_clears_the_recordings(dock, quiet, monkeypatch,
                                             two_flights):
-    """Otherwise the previous flight's data is processed again (§10.2)."""
+    """Otherwise the previous flight's data is processed again."""
     a, b = two_flights
     dock.target_folder_edit.setText(a)
     dock._on_target_folder_changed()
@@ -650,12 +797,12 @@ def test_removing_is_refused_while_a_step_runs(dock, quiet, monkeypatch,
     a, _b = two_flights
     dock.target_folder_edit.setText(a)
     dock._on_target_folder_changed()
-    dock.current_worker = object()
+    dock.worker = object()
     _confirm(monkeypatch, dock, True)
     try:
         dock.remove_flight()
     finally:
-        dock.current_worker = None
+        dock.worker = None
 
     assert len(dock._flights()) == 1
     assert quiet["info"]
@@ -696,7 +843,7 @@ def _add_existing(dock, monkeypatch, folder, name, accept=True):
                         lambda *a, **k: folder)
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: (name, True))
     monkeypatch.setattr(type(dock), "_confirm_existing_flight",
-                        lambda self, folder, existing: accept)
+                        lambda self, folder, existing, leaving="": accept)
     dock.browse_and_add_flight()
 
 
@@ -836,6 +983,19 @@ def test_the_flight_box_explains_the_folder_rule(dock):
     assert any("target folder" in text for text in texts)
 
 
+def test_the_outputs_are_set_in_the_flight_box(dock):
+    """The target folder is the first thing a new flight needs, so it is
+    where the flight is named, not in a box further down."""
+    from qgis.PyQt.QtWidgets import QGroupBox
+
+    boxes = {g.title(): g for g in dock.findChildren(QGroupBox)}
+    for widget in (dock.target_folder_edit, dock.migrate_btn,
+                   dock.target_crs_edit, dock.target_crs_auto_btn,
+                   dock.legacy_text_outputs_check):
+        assert boxes["Flight"].isAncestorOf(widget)
+    assert "Output Configuration" not in boxes
+
+
 def test_the_flight_info_wraps(dock):
     """A label that does not wrap widens every tab."""
     from qgis.PyQt.QtWidgets import QGroupBox, QLabel
@@ -860,4 +1020,262 @@ def test_a_flight_without_a_target_folder_shows_nothing_processed(
     for label in (dock.extract_status, dock.detect_status, dock.track_status,
                   dock.orthomosaic_status, dock.embeddings_status,
                   dock.perpendicular_status):
+        assert "Completed" not in label.text()
+
+
+# ---------------------------------------------------------------------------
+# While a step runs
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def running(dock, monkeypatch):
+    """A step that has been started the way the dock starts one - but never
+    finishes. The guards used to look at an attribute nothing set, which the
+    tests set by hand; this goes through start_worker instead."""
+    from bambi_wildlife_detection.dock import step_runner
+
+    class Idle:
+        def __init__(self, *args, **kwargs):
+            self.finished = self.error = self.progress = self.log = self
+            self.started = self
+
+        def connect(self, *_args):
+            pass
+
+        def moveToThread(self, *_args):
+            pass
+
+        def start(self):
+            pass
+
+        def run(self):
+            pass
+
+        def quit(self):
+            pass
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(step_runner, "ProcessingWorker", Idle)
+    monkeypatch.setattr(step_runner, "QThread", Idle)
+
+    def start():
+        dock.start_worker("flight_route")
+        assert dock._step_is_running()
+
+    yield start
+    dock.worker = None
+
+
+def test_a_started_step_blocks_switching(dock, quiet, monkeypatch,
+                                         two_flights, running):
+    a, b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    _add(dock, monkeypatch, b, "Forest")
+    running()
+
+    dock.flight_combo.setCurrentIndex(0)
+
+    assert dock._active_flight()["name"] == "Forest"
+    assert dock.flight_combo.currentIndex() == 1
+    assert quiet["info"]
+
+
+def test_a_started_step_blocks_adding_a_flight(dock, quiet, monkeypatch,
+                                               two_flights, running):
+    a, b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    running()
+
+    _add(dock, monkeypatch, b, "Forest")            # browse and add
+    dock.flight_name_edit.setText("Ridge")
+    dock.add_flight()                                # by name
+
+    assert len(dock._flights()) == 1
+    assert len(quiet["info"]) == 2
+
+
+def test_a_started_step_blocks_removing_the_flight(dock, quiet, monkeypatch,
+                                                   two_flights, running):
+    a, _b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    _confirm(monkeypatch, dock, True)
+    running()
+
+    dock.remove_flight()
+
+    assert len(dock._flights()) == 1
+    assert quiet["info"]
+
+
+def test_a_started_step_keeps_the_flight_in_its_folder(dock, quiet,
+                                                       monkeypatch,
+                                                       two_flights, running):
+    """Typing another target folder moves the flight; under a running step
+    the results would be reported against a folder they are not in."""
+    a, b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    running()
+
+    dock.target_folder_edit.setText(b)
+    dock._on_target_folder_changed()
+
+    assert dock._active_flight()["target_folder"] == a
+    assert dock.target_folder_edit.text() == a
+    assert quiet["info"]
+
+
+def test_once_the_step_has_finished_flights_can_be_switched(
+        dock, quiet, monkeypatch, two_flights, running):
+    a, b = two_flights
+    dock.target_folder_edit.setText(a)
+    dock._on_target_folder_changed()
+    _add(dock, monkeypatch, b, "Forest")
+    running()
+    dock.on_worker_finished("flight_route", False)
+
+    dock.flight_combo.setCurrentIndex(0)
+
+    assert dock._active_flight()["target_folder"] == a
+
+
+
+# ---------------------------------------------------------------------------
+# What a new flight starts from
+# ---------------------------------------------------------------------------
+
+def _first_flight(dock, folder):
+    dock.target_folder_edit.setText(folder)
+    dock.target_crs_edit.setText("EPSG:32633")
+    dock._on_target_folder_changed()
+
+
+def test_a_default_flight_starts_as_a_new_form_does(dock, quiet, monkeypatch,
+                                                    two_flights):
+    """ "Default configuration" took the values a project saved before a
+    setting existed is loaded with - photo mode, crop padding 0.10 (the
+    classifiers were trained with 0.25), the first-frame orthomosaic, no
+    measured flight-log margin - instead of what a new form shows."""
+    a, b = two_flights
+    pristine = dict(dock._pristine_config)
+    _first_flight(dock, a)
+    # the first flight is configured differently
+    dock.video_mode_check.setChecked(False)
+    dock.classification_padding_spin.setValue(0.5)
+    dock.ortho_method_combo.setCurrentIndex(1)
+    dock.airdata_padding_auto_check.setChecked(False)
+
+    _add(dock, monkeypatch, b, "Forest", copy_configuration=False)
+
+    now = dock._current_config_values()
+    different = {key: (pristine[key], now[key]) for key in pristine
+                 if pristine[key] != now[key] and key != "Input/TargetFolder"}
+    assert different == {}
+    assert dock.video_mode_check.isChecked()
+    assert dock.classification_padding_spin.value() == 0.25
+    assert dock.ortho_method_combo.currentIndex() == 4
+    assert dock.airdata_padding_auto_check.isChecked()
+
+
+def test_a_copied_flight_keeps_the_settings_and_a_new_forms_inputs(
+        dock, quiet, monkeypatch, two_flights):
+    """The recordings are cleared whichever way - to what a new form shows,
+    which is video mode (it switched to photo mode)."""
+    a, b = two_flights
+    _first_flight(dock, a)
+    dock.classification_padding_spin.setValue(0.5)
+    dock.ortho_method_combo.setCurrentIndex(1)
+
+    _add(dock, monkeypatch, b, "Forest", copy_configuration=True)
+
+    assert dock.classification_padding_spin.value() == 0.5
+    assert dock.ortho_method_combo.currentIndex() == 1
+    assert dock.video_mode_check.isChecked() == \
+        dock._pristine_config["Input/VideoMode"]
+
+
+def test_the_stored_defaults_the_classifiers_depend_on_are_the_forms(dock):
+    """A flight whose store has no value is loaded with the schema's."""
+    from bambi_wildlife_detection.core import config_schema
+    from bambi_wildlife_detection.core.classification import CropConfig
+
+    defaults = {entry.key: entry.default
+                for entry in config_schema.CONFIG_ENTRIES}
+    assert defaults["Classification/CropPadding"] == CropConfig().padding
+    assert dock._pristine_config["Classification/CropPadding"] == \
+        CropConfig().padding
+    assert defaults["Classification/CropSize"] == CropConfig().size == \
+        dock._pristine_config["Classification/CropSize"]
+
+
+# ---------------------------------------------------------------------------
+# A new QGIS project starts without flights
+# ---------------------------------------------------------------------------
+
+def test_a_new_project_has_no_flights(dock, quiet, two_flights):
+    """The form was emptied but the flights stayed, one of them active."""
+    a, _b = two_flights
+    _first_flight(dock, a)
+    dock.flight_name_edit.setText("half typed")
+
+    QgsProject.instance().clear()
+
+    assert dock._flights() == []
+    assert dock._active_flight() is None
+    assert dock.flight_combo.count() == 0
+    assert dock.target_folder_edit.text() == ""
+    assert dock.flight_name_edit.text() == ""
+    assert not dock.flight_remove_btn.isEnabled()
+
+
+def test_the_previous_projects_flight_is_not_pointed_at_the_new_folder(
+        dock, quiet, monkeypatch, two_flights):
+    a, b = two_flights
+    monkeypatch.setattr(type(dock), "_prompt_flight_name",
+                        lambda self, folder: "Meadow")
+    _first_flight(dock, a)
+    dock.confidence_spin.setValue(0.9)
+    dock.save_config_to_project()
+
+    QgsProject.instance().clear()
+    monkeypatch.setattr(type(dock), "_prompt_flight_name",
+                        lambda self, folder: "Forest")
+    dock.target_folder_edit.setText(b)
+    dock._on_target_folder_changed()
+
+    assert dock._flights() == [{"name": "Forest", "target_folder": b}]
+    assert flights.load_config(a)["Detection/Confidence"] == "0.9"
+
+
+def test_saving_the_new_project_does_not_carry_the_old_flights(
+        dock, quiet, two_flights):
+    import json
+
+    from bambi_wildlife_detection.gui_utils import PLUGIN_SCOPE
+
+    a, _b = two_flights
+    _first_flight(dock, a)
+    project = QgsProject.instance()
+    project.clear()
+
+    dock._on_project_write(None)
+
+    stored, _ok = project.readEntry(PLUGIN_SCOPE, "Flights/List", "")
+    assert json.loads(stored) == []
+
+
+def test_a_new_project_shows_nothing_as_processed(dock, quiet, two_flights):
+    a, _b = two_flights
+    _first_flight(dock, a)
+    for step in ("extract_thermal_frames", "detection", "tracking"):
+        dock.update_status(step, "🟢 Completed")
+
+    QgsProject.instance().clear()
+
+    for label in (dock.extract_status, dock.detect_status, dock.track_status):
         assert "Completed" not in label.text()
