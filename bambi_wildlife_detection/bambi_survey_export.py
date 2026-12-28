@@ -35,7 +35,7 @@ class SurveyExportMixin:
         from .bambi_processing import CancelledException
         from .core import dataset_export, exporters
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         settings = dict(config.get("dataset_export") or {})
         key = settings.get("format") or "coco"
         splits = settings.get("splits") or {}

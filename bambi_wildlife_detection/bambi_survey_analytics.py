@@ -28,14 +28,22 @@ class SurveyAnalyticsMixin:
     # The survey
     # ------------------------------------------------------------------ #
 
-    def _survey(self, config: Dict[str, Any]):
-        """The validated :class:`core.survey.Survey` of *config*."""
+    def _survey(self, config: Dict[str, Any], log_fn=None):
+        """The validated :class:`core.survey.Survey` of *config*. Every
+        survey tool starts here - and says in its log which flights were
+        placed with an approximated SRT or flight log
+        (core.flight_log_approx): what it finds for them is an overview."""
+        from .core import flight_log_approx
         from .core.survey import Survey, SurveyError
 
         try:
-            return Survey.from_config(config).validate()
+            survey = Survey.from_config(config).validate()
         except SurveyError as exc:
             raise RuntimeError(str(exc)) from exc
+        if log_fn:
+            for line in flight_log_approx.survey_warnings(survey.flights):
+                log_fn(f"WARNING: {line}")
+        return survey
 
     def _survey_area(self, survey, log_fn=None):
         """The survey plot / exclusion zones, when switched on and defined.
@@ -183,7 +191,7 @@ class SurveyAnalyticsMixin:
         any selected flight. Species with nothing to count are reported and
         left out rather than producing an empty result apiece.
         """
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         if not survey.per_species:
             return [("", survey.species)]
         area = self._survey_area(survey)
@@ -218,7 +226,7 @@ class SurveyAnalyticsMixin:
         ones to have too few observations, and that is a result about those
         species, not an error about the others.
         """
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         strata = self.survey_strata(config, source, log_fn)
         failures = []
         for index, (label, names) in enumerate(strata):
@@ -608,7 +616,7 @@ class SurveyAnalyticsMixin:
         """
         from .core import track_inventory
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         if log_fn:
             log_fn(f"Listing the tracked {survey.camera_label} individuals "
                    f"of {self._flights_note(survey)}...")
@@ -737,7 +745,7 @@ class SurveyAnalyticsMixin:
         """
         from .core import census
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         source = chosen_source(config, "census_source")
         if log_fn:
             log_fn(f"Building the {survey.camera_label} census summary "
@@ -858,7 +866,7 @@ class SurveyAnalyticsMixin:
                 f"Original error: {exc}"
             )
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         camera_suffix = survey.modality
         camera_name = survey.camera_label
         method = config.get("ortho_method", "first")
@@ -936,7 +944,7 @@ class SurveyAnalyticsMixin:
                 f"Original error: {exc}"
             )
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         camera_suffix = survey.modality
         camera_name = survey.camera_label
         cell_size = float(config.get("coverage_cell_size", 1.0))

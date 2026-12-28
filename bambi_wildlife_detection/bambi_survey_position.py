@@ -51,7 +51,7 @@ class SurveyPositionMixin:
             position_uncertainty as uncertainty, poses, store as _store)
         from .core.exporters import common
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         source = chosen_source(config, "position_source")
         try:
             accuracy = uncertainty.Accuracy.from_config(config)

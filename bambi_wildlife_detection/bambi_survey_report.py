@@ -85,7 +85,7 @@ class SurveyReportMixin:
         from .bambi_processing import CancelledException
         from .core import census, survey_report, survey_trend
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         source = chosen_source(config, "report_source")
         if log_fn:
             log_fn(f"Writing the survey report ({survey.camera_label}, "
@@ -342,6 +342,13 @@ class SurveyReportMixin:
         except Exception:  # noqa: BLE001 - a flight without a stored form
             quiet.detail(f"{flight.name} has no stored configuration")
             stored = {}
+
+        from .core import flight_log_approx
+        approximated = flight_log_approx.flight_notes(folder)
+        if approximated:
+            settings["Approximated inputs"] = (
+                ", ".join(approximated) + " - positions of limited "
+                "accuracy, an overview")
 
         project_path = store.project_path(folder)
         det_path = store.stage_path(folder, store.DETECTIONS, modality)

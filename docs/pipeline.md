@@ -73,9 +73,19 @@ the flight log, and every frame extraction repeats it in its log. Enter the
 real file when you have it - the note goes, and extracting again marks what
 was computed before as out of date.
 
-Use the results for an overview: maps, a census, labelling. Distance sampling
-and the population estimate depend on positions being right to the metre and
-should wait for the real files.
+Use the results for an overview: maps, a census, labelling. The survey tools
+keep track of it:
+
+- **Every survey tool** names, at the start of its log, the flights of the
+  survey whose frames were placed with an approximated SRT or flight log.
+- **Distance sampling** and the **population estimate** depend on distances
+  being right to the metre. They ask before they run on such flights, naming
+  them; the answer is *No* unless you say otherwise.
+- The **survey report** lists *Approximated inputs* among the settings of
+  each flight it applies to.
+
+A flight counts as approximated for as long as the approximated file is the
+one stored for it - save the flight with the real file and the warnings stop.
 
 ### Common inputs (both modes)
 

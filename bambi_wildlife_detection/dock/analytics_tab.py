@@ -717,6 +717,26 @@ class AnalyticsTabMixin:
             QMessageBox.warning(self, "Survey Analytics", str(exc))
             return None
 
+    def _accept_approximated(self, survey, tool: str) -> bool:
+        """For the tools that need positions right to the metre: ask
+        before running on flights whose frames were placed with an
+        approximated SRT or flight log (core.flight_log_approx). The other
+        tools say it in their log and run."""
+        from ..core import flight_log_approx
+
+        lines = flight_log_approx.survey_warnings(survey.flights)
+        if not lines:
+            return True
+        listed = "\n".join(f"- {line}" for line in lines)
+        answer = QMessageBox.question(
+            self, "Approximated inputs",
+            f"{tool} works with distances to the metre, and these flights "
+            f"cannot give them:\n\n{listed}\n\nThe result would be an "
+            "indication at best. Run it all the same?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
     def _survey_prerequisites(self, survey, checks) -> bool:
         """Run *checks(flight) -> [missing, ...]* on every flight; warn and
         return False when anything is missing."""
@@ -1424,6 +1444,8 @@ class AnalyticsTabMixin:
         survey = self._checked_survey()
         if survey is None:
             return
+        if not self._accept_approximated(survey, "Distance sampling"):
+            return
         source = self._survey_source()
         m = survey.modality
         if source == "tracks":
@@ -1629,6 +1651,8 @@ class AnalyticsTabMixin:
 
         survey = self._checked_survey()
         if survey is None:
+            return
+        if not self._accept_approximated(survey, "The population estimate"):
             return
         if not self.get_config().get("pop_methods"):
             QMessageBox.warning(

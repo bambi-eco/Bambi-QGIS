@@ -42,7 +42,7 @@ class SurveyGridMixin:
             env_landcover, grid_density, habitat, survey_grid,
             survey_rasters)
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         source = chosen_source(config, "grid_source")
         try:
             spec = survey_grid.GridSpec.from_config(config)

@@ -270,7 +270,7 @@ class EnvironmentMixin:
         from .core import store as _store
         from .core.survey import chosen_source
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         source = chosen_source(config, "habitat_source")
         area = self._survey_area(survey, log_fn)
         radius = float(config.get("environment_radius_m",

@@ -38,7 +38,7 @@ class SurveyReactionMixin:
         from .core import census, drone_reaction, groups, store as _store
         from .core.exporters import common
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         try:
             minimum = float(config.get(
                 "reaction_min_displacement_m",

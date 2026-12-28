@@ -131,6 +131,59 @@ def warnings(target_folder: str, srt_t: Sequence[str] = (),
     return lines
 
 
+def flight_notes(target_folder: str) -> List[str]:
+    """What of a flight's inputs is approximated, by what the flight has
+    stored as its SRT files and flight log: ``["Thermal SRT (from the
+    flight log)", ...]``; empty when nothing is, or nothing is stored."""
+    if not os.path.isfile(marks_path(target_folder)):
+        return []
+    from . import flights
+
+    try:
+        stored = flights.load_config(target_folder)
+    except Exception:  # noqa: BLE001 - a flight without a stored form
+        return []
+
+    def paths(key):
+        return [part.strip() for part in str(stored.get(key) or "").split(",")
+                if part.strip()]
+
+    used = in_use(target_folder, paths("Input/ThermalSrtPaths"),
+                  paths("Input/RgbSrtPaths"),
+                  str(stored.get("Input/AirdataPath") or "").strip())
+    return [LABELS.get(what, what) for what in sorted(used)]
+
+
+def survey_notes(flights_of_survey) -> Dict[str, List[str]]:
+    """``{flight name: what of its inputs is approximated}`` for the
+    flights of a survey (objects with ``name`` and ``target_folder``) that
+    have something approximated."""
+    found = {}
+    for flight in flights_of_survey:
+        notes = flight_notes(flight.target_folder)
+        if notes:
+            found[flight.name] = notes
+    return found
+
+
+#: What a survey tool says about a flight placed by approximated inputs.
+SURVEY_WARNING = (
+    "its frames were placed with an approximated {what} - positions are of "
+    "limited accuracy, good for an overview")
+
+
+def survey_warnings(flights_of_survey) -> List[str]:
+    """One line per flight of a survey whose inputs are approximated."""
+    return [f"{name}: " + SURVEY_WARNING.format(
+        what=" and ".join(_plain(note) for note in notes))
+        for name, notes in survey_notes(flights_of_survey).items()]
+
+
+def _plain(label: str) -> str:
+    """``"Thermal SRT (from the flight log)"`` as it reads in a sentence."""
+    return label[0].lower() + label[1:] if label[:1] != "R" else label
+
+
 def output_folder(target_folder: str) -> str:
     return os.path.join(target_folder, FOLDER)
 

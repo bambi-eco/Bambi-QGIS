@@ -37,7 +37,7 @@ class SurveyTrendMixin:
         from .bambi_processing import CancelledException
         from .core import habitat, survey_trend
 
-        survey = self._survey(config)
+        survey = self._survey(config, log_fn)
         source = chosen_source(config, "trend_source")
         gap = config.get("trend_gap_days", 0)
         ground = str(config.get("trend_ground") or survey_trend.SEEN)
