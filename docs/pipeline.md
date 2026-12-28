@@ -62,7 +62,10 @@ accuracy**, the missing one can be made from the other (since 9.1.1) - the
 | **Flight log** | the SRT files of a camera (thermal, else RGB) | DJI writes position, height and - on newer drones - the gimbal's angles into the SRT. Positions there change in steps about once a second and are smoothed over 1.5 s; the log gets a row every 0.1 s. | Precision of the position. A heading the SRT does not have is taken from the direction of travel, a camera pitch it does not have is taken to be straight down - both are said when it happens. |
 
 An SRT that carries no positions, only frame times (older drones), cannot
-stand in for a flight log; the plugin says so. With both files missing there
+stand in for a flight log; the plugin says so. With *Embedded SRT* ticked the
+SRT streams are taken out of the videos first. Photo mode has no SRT and no
+such button: there a missing flight log is made from the photos' EXIF data, as
+before. With both files missing there
 is nothing to go by.
 
 The approximated files are ordinary SRT / CSV files in

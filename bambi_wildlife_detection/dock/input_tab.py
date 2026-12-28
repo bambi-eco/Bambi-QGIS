@@ -170,13 +170,22 @@ class InputTabMixin:
         """Make a flight log from the SRT files of a camera."""
         from ..core import flight_log_approx
 
-        srts = self._paths_in(self.thermal_srt_paths_edit) or \
-            self._paths_in(self.rgb_srt_paths_edit)
+        if not self.video_mode_check.isChecked():
+            return                      # photos have no SRT to go by
+        if self.embedded_srt_check.isChecked():
+            # the SRT is a stream inside the videos: taken out of them
+            videos = self._paths_in(self.thermal_video_paths_edit) or \
+                self._paths_in(self.rgb_video_paths_edit)
+            srts = self._resolve_embedded_srts(videos) if videos else []
+        else:
+            srts = self._paths_in(self.thermal_srt_paths_edit) or \
+                self._paths_in(self.rgb_srt_paths_edit)
         if not srts:
             QMessageBox.warning(
                 self, "Approximate flight log",
-                "Enter the SRT files of a camera first: the flight log is "
-                "made from the positions they carry.")
+                "Enter the SRT files of a camera first - or, with "
+                "'Embedded SRT' ticked, its videos: the flight log is made "
+                "from the positions they carry.")
             return
         target = self._approximation_target()
         if not target:
@@ -1144,6 +1153,10 @@ class InputTabMixin:
         self.thermal_vis_group.setVisible(not video_mode)
         self.embedded_srt_check.setVisible(video_mode)
         self._airdata_exif_info_label.setVisible(not video_mode)
+        # A flight log is approximated from SRT files, which photos do not
+        # have: in photo mode a missing log is made from the photos' own
+        # EXIF data anyway (the note above).
+        self.airdata_approx_btn.setVisible(video_mode)
         if not video_mode:
             self.embedded_srt_check.setChecked(False)
         self.extract_sampling_rate_check.setEnabled(video_mode)

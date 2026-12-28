@@ -201,3 +201,57 @@ def test_an_extraction_says_so_in_its_log(flight):
         {"target_folder": flight, "thermal_srt_paths": ["/data/real.SRT"]},
         lines.append)
     assert lines == []
+
+
+# ---------------------------------------------------------------------------
+# Photo mode, and SRTs inside the videos
+# ---------------------------------------------------------------------------
+
+def test_photos_have_no_srt_to_make_a_flight_log_from(dock, flight, said,
+                                                      monkeypatch):
+    """In photo mode a missing flight log is made from the photos' EXIF
+    data anyway; the button would promise something else."""
+    monkeypatch.setattr(fla, "airdata_from_srt", lambda *a, **k: pytest.fail(
+        "nothing to approximate from"))
+    assert not dock.airdata_approx_btn.isHidden()
+
+    dock.video_mode_check.setChecked(False)
+
+    assert dock.airdata_approx_btn.isHidden()
+    assert not dock._airdata_exif_info_label.isHidden()
+    dock.approximate_airdata()                      # e.g. from a script
+    assert said["warning"] == [] and dock.airdata_path_edit.text() == ""
+
+    dock.video_mode_check.setChecked(True)
+    assert not dock.airdata_approx_btn.isHidden()
+
+
+def test_the_photo_groups_are_folded_too(dock):
+    dock.video_mode_check.setChecked(False)
+
+    assert dock.thermal_photo_group.isCollapsed()
+    assert dock.rgb_photo_group.isCollapsed()
+    assert dock.thermal_photo_group.note() == "optional, not set"
+
+
+def test_srts_inside_the_videos_are_taken_out_for_the_flight_log(
+        dock, flight, said, monkeypatch):
+    calls = []
+
+    def make(srts, target, utc_offset_hours=0.0, **more):
+        calls.append(list(srts))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        open(target, "w").close()
+        return {"files": [target], "rows": 10, "assumed": ["coarse"]}
+
+    monkeypatch.setattr(fla, "airdata_from_srt", make)
+    monkeypatch.setattr(
+        type(dock), "_resolve_embedded_srts",
+        lambda self, videos: [video + ".srt" for video in videos])
+    dock.thermal_video_paths_edit.setText("/data/a_T.MP4")
+    dock.embedded_srt_check.setChecked(True)
+
+    dock.approximate_airdata()
+
+    assert calls == [["/data/a_T.MP4.srt"]]
+    assert dock.airdata_path_edit.text().endswith("airdata_from_srt.csv")
