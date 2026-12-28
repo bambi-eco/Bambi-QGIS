@@ -25,12 +25,56 @@ from qgis.PyQt.QtWidgets import (
 
 from ..austria_dem_downloader import DEMDownloadWorker, GeoTIFFConversionWorker
 from ..bambi_calibrations import THERMAL_CALIBRATIONS, RGB_CALIBRATIONS
-from ..gui_utils import FitTabWidget
+from ..gui_utils import CollapsibleGroupBox, FitTabWidget
 from ..core import quiet
 
 
 class InputTabMixin:
     """Mixed into :class:`BambiDockWidget`."""
+
+    # ------------------------------------------------------------------
+    # The camera groups: folded until they hold something
+    # ------------------------------------------------------------------
+
+    def _camera_groups(self):
+        """``(group, the field that says whether it is used, what it
+        counts)`` of the thermal and RGB groups, videos and photos."""
+        return (
+            (self.thermal_video_group, self.thermal_video_paths_edit,
+             "video"),
+            (self.rgb_video_group, self.rgb_video_paths_edit, "video"),
+            (self.thermal_photo_group, self.thermal_photo_dir_edit, "folder"),
+            (self.rgb_photo_group, self.rgb_photo_dir_edit, "folder"),
+        )
+
+    @staticmethod
+    def _camera_group_note(text: str, what: str) -> str:
+        """What a group's heading says about its content."""
+        text = (text or "").strip()
+        if not text:
+            return "optional, not set"
+        if what == "folder":
+            return os.path.basename(os.path.normpath(text)) or text
+        count = len([part for part in text.split(",") if part.strip()])
+        return f"{count} video" + ("" if count == 1 else "s")
+
+    def _on_camera_input_changed(self, group, edit, what: str) -> None:
+        """A camera's input changed: its heading says what it holds, and a
+        folded group that got something is opened. Nothing is folded here -
+        not under somebody who is typing, and not a group that was opened
+        to be filled in."""
+        group.set_note(self._camera_group_note(edit.text(), what))
+        if edit.text().strip() and group.isCollapsed():
+            group.setCollapsed(False)
+
+    def _sync_camera_groups(self) -> None:
+        """After a flight was loaded or the form was reset: the groups that
+        hold something are open, the others folded."""
+        if not hasattr(self, "thermal_video_group"):
+            return
+        for group, edit, what in self._camera_groups():
+            group.set_note(self._camera_group_note(edit.text(), what))
+            group.setCollapsed(not edit.text().strip())
 
     def _build_input_tab(self, main_tabs):
         """The Input tab: videos or photos, flight log, calibrations, the
@@ -245,14 +289,25 @@ class InputTabMixin:
         input_mode_row.addWidget(self._input_mode_info_btn)
         input_layout.addLayout(input_mode_row)
 
+        # Thermal and RGB are folded away until they hold something: most
+        # flights use one camera, and two open groups asked for both.
+        cameras_hint = QLabel(
+            "Thermal and RGB are both optional - fill in the camera you "
+            "use: one of them, or both. Click a heading to open it.")
+        cameras_hint.setWordWrap(True)
+        cameras_hint.setStyleSheet("color: gray; font-size: 10px;")
+        input_layout.addWidget(cameras_hint)
+
         # ── Video inputs container ─────────────────────────────────────────
         self.video_inputs_widget = QWidget()
         video_inputs_layout = QVBoxLayout(self.video_inputs_widget)
         video_inputs_layout.setContentsMargins(0, 0, 0, 0)
         video_inputs_layout.setSpacing(4)
 
-        thermal_group = QGroupBox("Thermal Video Inputs")
-        thermal_layout = QFormLayout(thermal_group)
+        thermal_group = CollapsibleGroupBox("Thermal Video Inputs",
+                                            collapsed=True)
+        self.thermal_video_group = thermal_group
+        thermal_layout = QFormLayout(thermal_group.body)
 
         self.thermal_video_paths_edit = QLineEdit()
         self.thermal_video_paths_edit.setPlaceholderText("Comma-separated paths to thermal video files (_T_)")
@@ -304,8 +359,9 @@ class InputTabMixin:
         video_inputs_layout.addWidget(thermal_group)
 
         # RGB Video inputs
-        rgb_group = QGroupBox("RGB Video Inputs")
-        rgb_layout = QFormLayout(rgb_group)
+        rgb_group = CollapsibleGroupBox("RGB Video Inputs", collapsed=True)
+        self.rgb_video_group = rgb_group
+        rgb_layout = QFormLayout(rgb_group.body)
 
         self.rgb_video_paths_edit = QLineEdit()
         self.rgb_video_paths_edit.setPlaceholderText("Comma-separated paths to RGB video files (_W_ or _V_)")
@@ -365,8 +421,10 @@ class InputTabMixin:
         photo_inputs_layout.setSpacing(4)
 
         # Thermal photo group
-        thermal_photo_group = QGroupBox("Thermal Photo Inputs")
-        thermal_photo_layout = QFormLayout(thermal_photo_group)
+        thermal_photo_group = CollapsibleGroupBox("Thermal Photo Inputs",
+                                                  collapsed=True)
+        self.thermal_photo_group = thermal_photo_group
+        thermal_photo_layout = QFormLayout(thermal_photo_group.body)
 
         self.thermal_photo_dir_edit = QLineEdit()
         self.thermal_photo_dir_edit.setPlaceholderText("Folder containing thermal photos")
@@ -407,8 +465,10 @@ class InputTabMixin:
         photo_inputs_layout.addWidget(thermal_photo_group)
 
         # RGB photo group
-        rgb_photo_group = QGroupBox("RGB Photo Inputs")
-        rgb_photo_layout = QFormLayout(rgb_photo_group)
+        rgb_photo_group = CollapsibleGroupBox("RGB Photo Inputs",
+                                              collapsed=True)
+        self.rgb_photo_group = rgb_photo_group
+        rgb_photo_layout = QFormLayout(rgb_photo_group.body)
 
         self.rgb_photo_dir_edit = QLineEdit()
         self.rgb_photo_dir_edit.setPlaceholderText("Folder containing RGB photos")
@@ -451,6 +511,11 @@ class InputTabMixin:
         input_layout.addWidget(self.photo_inputs_widget)
 
         self.video_mode_check.stateChanged.connect(self._on_input_mode_changed)
+        for group, edit, what in self._camera_groups():
+            edit.textChanged.connect(
+                lambda _text, g=group, e=edit, w=what:
+                self._on_camera_input_changed(g, e, w))
+        self._sync_camera_groups()
 
         # Common inputs
         common_group = QGroupBox("Flight Data")

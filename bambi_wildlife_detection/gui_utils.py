@@ -3,7 +3,10 @@
 
 from qgis.PyQt.QtGui import QCursor
 from qgis.PyQt.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
-from qgis.PyQt.QtWidgets import QApplication, QStackedWidget, QTabWidget
+from qgis.PyQt.QtWidgets import (
+    QApplication, QGroupBox, QSizePolicy, QStackedWidget, QTabWidget,
+    QToolButton, QVBoxLayout, QWidget,
+)
 
 
 def fit_to_screen(widget, width: int, height: int):
@@ -107,6 +110,92 @@ def write_alfs_selection(engine, raycaster):
     project.writeEntry(PLUGIN_SCOPE, _ALFS_RAYCASTER_ENTRY,
                        alfs_runtime.resolve_raycaster(raycaster))
     project.setDirty(True)
+
+
+class CollapsibleGroupBox(QGroupBox):
+    """A group that can be folded away under its heading.
+
+    The heading is a button with an arrow; a click on it shows or hides
+    what the group holds. For parts of a form that not everybody needs:
+    folded, they say "there is more here if you want it" instead of asking
+    to be filled in.
+
+    What the group holds goes into :attr:`body`::
+
+        box = CollapsibleGroupBox("Thermal Video Inputs", collapsed=True)
+        form = QFormLayout(box.body)
+
+    The heading can carry a short note after the title (:meth:`set_note`),
+    so that a folded group still says what is in it.
+    """
+
+    #: the group was folded (True) or unfolded (False)
+    collapsedChanged = pyqtSignal(bool)
+
+    def __init__(self, title: str = "", parent=None, collapsed: bool = False):
+        super().__init__(parent)
+        self._title = title
+        self._note = ""
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 4, 6, 6)
+        outer.setSpacing(4)
+        self.header = QToolButton()
+        self.header.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setAutoRaise(True)
+        self.header.setCheckable(True)
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                  QSizePolicy.Policy.Fixed)
+        self.header.setStyleSheet(
+            "QToolButton { border: none; font-weight: bold; "
+            "text-align: left; padding: 2px; }")
+        self.header.setToolTip("Click to show or hide")
+        self.header.toggled.connect(self._on_toggled)
+        outer.addWidget(self.header)
+        #: put the group's layout on this
+        self.body = QWidget()
+        outer.addWidget(self.body)
+        self._update_header()
+        self.setCollapsed(collapsed)
+
+    def title(self) -> str:
+        return self._title
+
+    def setTitle(self, title: str) -> None:
+        self._title = title
+        self._update_header()
+
+    def note(self) -> str:
+        return self._note
+
+    def set_note(self, note: str) -> None:
+        """A few words after the title - what the group holds, or that it
+        is optional."""
+        self._note = note or ""
+        self._update_header()
+
+    def _update_header(self) -> None:
+        self.header.setText(
+            f"{self._title}  -  {self._note}" if self._note else self._title)
+
+    def isCollapsed(self) -> bool:
+        return not self.header.isChecked()
+
+    def setCollapsed(self, collapsed: bool) -> None:
+        if self.header.isChecked() == (not collapsed):
+            self._apply(collapsed)          # the first time: no signal yet
+            return
+        self.header.setChecked(not collapsed)
+
+    def _on_toggled(self, expanded: bool) -> None:
+        self._apply(not expanded)
+        self.collapsedChanged.emit(not expanded)
+
+    def _apply(self, collapsed: bool) -> None:
+        self.header.setArrowType(Qt.ArrowType.RightArrow if collapsed
+                                 else Qt.ArrowType.DownArrow)
+        self.body.setVisible(not collapsed)
+        self.updateGeometry()
 
 
 class FitTabWidget(QTabWidget):

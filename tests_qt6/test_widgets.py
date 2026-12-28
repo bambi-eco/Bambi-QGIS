@@ -283,3 +283,79 @@ def test_field_types_exist_without_qvariants_qt5_names(app):
     assert FieldType.Double == QMetaType.Type.Double
     assert FieldType.String == QMetaType.Type.QString
     assert FieldType.Bool == QMetaType.Type.Bool
+
+
+# ---------------------------------------------------------------------------
+# A group that folds away (9.1.1)
+# ---------------------------------------------------------------------------
+
+def _collapsible(collapsed):
+    from PyQt6.QtWidgets import QFormLayout, QLineEdit
+
+    box = _class("gui_utils", "CollapsibleGroupBox")(
+        "Thermal Video Inputs", collapsed=collapsed)
+    QFormLayout(box.body).addRow("Videos:", QLineEdit())
+    return box
+
+
+def test_a_folded_group_shows_its_heading_only(shown):
+    box = _collapsible(True)
+    shown(box, 400, 200)
+
+    assert box.isCollapsed()
+    assert not box.body.isVisible()
+    assert box.header.isVisible()
+    assert box.header.text() == "Thermal Video Inputs"
+    assert box.header.arrowType() == Qt.ArrowType.RightArrow
+
+
+def test_a_click_on_the_heading_opens_and_folds_it(shown):
+    box = _collapsible(True)
+    shown(box, 400, 200)
+    heard = []
+    box.collapsedChanged.connect(heard.append)
+    folded = box.sizeHint().height()
+
+    QTest.mouseClick(box.header, Qt.MouseButton.LeftButton)
+
+    assert not box.isCollapsed() and box.body.isVisible()
+    assert box.header.arrowType() == Qt.ArrowType.DownArrow
+    assert box.sizeHint().height() > folded
+
+    QTest.mouseClick(box.header, Qt.MouseButton.LeftButton)
+
+    assert box.isCollapsed() and not box.body.isVisible()
+    assert box.sizeHint().height() == folded
+    assert heard == [False, True]
+
+
+def test_a_group_may_start_open(shown):
+    box = _collapsible(False)
+    shown(box, 400, 200)
+
+    assert not box.isCollapsed() and box.body.isVisible()
+    assert box.header.arrowType() == Qt.ArrowType.DownArrow
+
+
+def test_the_heading_says_what_a_folded_group_holds(app):
+    box = _collapsible(True)
+
+    box.set_note("2 videos")
+    assert box.header.text() == "Thermal Video Inputs  -  2 videos"
+    assert (box.title(), box.note()) == ("Thermal Video Inputs", "2 videos")
+
+    box.set_note("")
+    box.setTitle("Thermal")
+    assert box.header.text() == "Thermal"
+
+
+def test_setting_it_to_what_it_is_says_nothing(app):
+    box = _collapsible(True)
+    heard = []
+    box.collapsedChanged.connect(heard.append)
+
+    box.setCollapsed(True)
+    assert heard == []
+
+    box.setCollapsed(False)
+    assert heard == [False] and not box.isCollapsed()

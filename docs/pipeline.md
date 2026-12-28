@@ -17,6 +17,12 @@ This guide covers the main workflow of the plugin: configuring inputs, running t
 
 Open the dock widget via the **BAMBI** toolbar icon and select the **input mode** (Video or Photo) in the **Input** tab.
 
+A flight needs **one camera - thermal or RGB - not both**. The thermal and the
+RGB group are folded on a new flight (since 9.1.1): click a heading to open
+the group for the camera you use, or both. A folded heading says what the
+group holds (`2 videos`, the photo folder's name) or `optional, not set`, and
+a group that holds something opens by itself when a flight is loaded.
+
 ### Video mode
 
 Used when the drone recorded continuous video (thermal and/or RGB). Each camera requires:

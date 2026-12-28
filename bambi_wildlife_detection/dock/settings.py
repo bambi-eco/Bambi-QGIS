@@ -631,6 +631,7 @@ class SettingsMixin:
             self._reset_position_settings()
         if hasattr(self, 'report_title_edit'):
             self._reset_report_settings()
+        self._sync_camera_groups()
 
         self.log("Configuration reset to defaults")
 
@@ -922,6 +923,7 @@ class SettingsMixin:
         self._apply_classification_models_to_table()
         self._sync_stage_cameras()
         self._apply_custom_implementations()
+        self._sync_camera_groups()
 
         self.log("Configuration loaded from project")
 
@@ -996,6 +998,7 @@ class SettingsMixin:
         self._apply_classification_models_to_table()
         self._sync_stage_cameras()
         self._apply_custom_implementations()
+        self._sync_camera_groups()
 
         if unreadable:
             text = (f"The settings of flight '{name}' could not be read from "
