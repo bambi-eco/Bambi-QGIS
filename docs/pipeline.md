@@ -48,6 +48,35 @@ In photo mode, GPS positions are matched to images via timestamps in the AirData
 
 ![Photo Input](../images/input_tab.png)
 
+### A missing SRT or flight log: Approximate
+
+Frames are placed by two files: the SRT says *when* each frame was taken, the
+AirData flight log *where the drone was* at that time. With one of them
+missing nothing can be extracted. For a **first look at a flight, with limited
+accuracy**, the missing one can be made from the other (since 9.1.1) - the
+**Approximate…** button next to the field:
+
+| Missing | Made from | How | What is lost |
+|---|---|---|---|
+| **SRT** (per camera) | the videos and the flight log | The log marks when video was recorded (`isVideo`). The frames of each video are spread evenly over its recording, at the video's own frame rate. A recording that DJI cut into several files is recognised; recordings nobody handed in are passed over. | How exactly the mark and the first frame coincide: the whole video may be off by a second or so - some metres along the flight line at survey speed. The *flight log margin* (Configuration → Extraction) can take part of that up. |
+| **Flight log** | the SRT files of a camera (thermal, else RGB) | DJI writes position, height and - on newer drones - the gimbal's angles into the SRT. Positions there change in steps about once a second and are smoothed over 1.5 s; the log gets a row every 0.1 s. | Precision of the position. A heading the SRT does not have is taken from the direction of travel, a camera pitch it does not have is taken to be straight down - both are said when it happens. |
+
+An SRT that carries no positions, only frame times (older drones), cannot
+stand in for a flight log; the plugin says so. With both files missing there
+is nothing to go by.
+
+The approximated files are ordinary SRT / CSV files in
+`<target>/approximated/` and are entered in the form for you. The camera's
+clock is taken to be as far ahead of UTC as the *Timezone* setting says.
+While an approximated file is in use, the Input tab says so in orange under
+the flight log, and every frame extraction repeats it in its log. Enter the
+real file when you have it - the note goes, and extracting again marks what
+was computed before as out of date.
+
+Use the results for an overview: maps, a census, labelling. Distance sampling
+and the population estimate depend on positions being right to the metre and
+should wait for the real files.
+
 ### Common inputs (both modes)
 
 Name, target folder and target CRS are in the **Flight** box at the top of the

@@ -75,6 +75,141 @@ class InputTabMixin:
         for group, edit, what in self._camera_groups():
             group.set_note(self._camera_group_note(edit.text(), what))
             group.setCollapsed(not edit.text().strip())
+        self._refresh_approximated_label()
+
+    # ------------------------------------------------------------------
+    # A missing SRT or flight log, approximated (core.flight_log_approx)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _approximate_button(tooltip: str) -> QPushButton:
+        button = QPushButton("Approximate…")
+        button.setToolTip(tooltip)
+        return button
+
+    @staticmethod
+    def _paths_in(edit) -> List[str]:
+        return [part.strip() for part in edit.text().split(",")
+                if part.strip()]
+
+    def _refresh_approximated_label(self) -> None:
+        """Say which of the flight's inputs are approximated - for as long
+        as the approximated files are the ones entered."""
+        if not hasattr(self, "approximated_label"):
+            return
+        from ..core import flight_log_approx
+
+        target = self.target_folder_edit.text().strip() if hasattr(
+            self, "target_folder_edit") else ""
+        lines = flight_log_approx.warnings(
+            target, self._paths_in(self.thermal_srt_paths_edit),
+            self._paths_in(self.rgb_srt_paths_edit),
+            self.airdata_path_edit.text().strip()) if target else []
+        self.approximated_label.setText("\n".join(lines))
+        self.approximated_label.setVisible(bool(lines))
+
+    def _approximation_target(self) -> str:
+        """The flight's folder, or ``""`` after telling the user that an
+        approximated file needs a flight to belong to."""
+        target = self.target_folder_edit.text().strip()
+        if not target:
+            QMessageBox.warning(
+                self, "Approximate",
+                "Set the flight's target folder first: the approximated "
+                "file is written there.")
+        return target
+
+    def approximate_srt(self, modality: str) -> None:
+        """Make SRT files for a camera's videos from the flight log."""
+        from ..core import flight_log_approx
+
+        thermal = modality == "t"
+        videos_edit = (self.thermal_video_paths_edit if thermal
+                       else self.rgb_video_paths_edit)
+        srt_edit = (self.thermal_srt_paths_edit if thermal
+                    else self.rgb_srt_paths_edit)
+        camera = "thermal" if thermal else "RGB"
+        videos = self._paths_in(videos_edit)
+        log_path = self.airdata_path_edit.text().strip()
+        if not videos or not log_path:
+            QMessageBox.warning(
+                self, "Approximate SRT",
+                f"Enter the {camera} videos and the AirData flight log "
+                "first: the frame times are taken from the recordings the "
+                "log marks.")
+            return
+        target = self._approximation_target()
+        if not target:
+            return
+        try:
+            found = flight_log_approx.srt_from_airdata(
+                videos, log_path,
+                os.path.join(flight_log_approx.output_folder(target),
+                             f"srt_{modality}"),
+                utc_offset_hours=self._get_timezone_offset(), log=self.log)
+        except flight_log_approx.ApproximationError as exc:
+            QMessageBox.warning(self, "Approximate SRT", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - a file nobody can read
+            quiet.problem("Approximating the SRT failed")
+            QMessageBox.critical(self, "Approximate SRT", str(exc))
+            return
+        flight_log_approx.mark(
+            target, flight_log_approx.SRT_T if thermal
+            else flight_log_approx.SRT_W, found["files"],
+            [log_path] + videos, found["assumed"])
+        if self.embedded_srt_check.isChecked():
+            self.embedded_srt_check.setChecked(False)
+        srt_edit.setText(", ".join(found["files"]))
+        self._refresh_approximated_label()
+        self._say_approximated(
+            f"{len(found['files'])} {camera} SRT file(s) with "
+            f"{found['frames']} frame times", found)
+
+    def approximate_airdata(self) -> None:
+        """Make a flight log from the SRT files of a camera."""
+        from ..core import flight_log_approx
+
+        srts = self._paths_in(self.thermal_srt_paths_edit) or \
+            self._paths_in(self.rgb_srt_paths_edit)
+        if not srts:
+            QMessageBox.warning(
+                self, "Approximate flight log",
+                "Enter the SRT files of a camera first: the flight log is "
+                "made from the positions they carry.")
+            return
+        target = self._approximation_target()
+        if not target:
+            return
+        path = os.path.join(flight_log_approx.output_folder(target),
+                            "airdata_from_srt.csv")
+        try:
+            found = flight_log_approx.airdata_from_srt(
+                srts, path, utc_offset_hours=self._get_timezone_offset(),
+                log=self.log)
+        except flight_log_approx.ApproximationError as exc:
+            QMessageBox.warning(self, "Approximate flight log", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - a file nobody can read
+            quiet.problem("Approximating the flight log failed")
+            QMessageBox.critical(self, "Approximate flight log", str(exc))
+            return
+        flight_log_approx.mark(target, flight_log_approx.AIRDATA,
+                               found["files"], srts, found["assumed"])
+        self.airdata_path_edit.setText(path)
+        self._refresh_approximated_label()
+        self._say_approximated(
+            f"A flight log with {found['rows']} rows", found)
+
+    def _say_approximated(self, what: str, found: dict) -> None:
+        assumed = "\n".join(f"- {line}" for line in found["assumed"])
+        self.log(f"Approximated: {what}")
+        QMessageBox.information(
+            self, "Approximated",
+            f"{what} written to:\n{os.path.dirname(found['files'][0])}\n\n"
+            "This is for a first look. Positions are of limited accuracy; "
+            f"what was assumed:\n{assumed}\n\nReplace the file by the "
+            "real one when you have it.")
 
     def _build_input_tab(self, main_tabs):
         """The Input tab: videos or photos, flight log, calibrations, the
@@ -327,6 +462,14 @@ class InputTabMixin:
         thermal_srt_browse_btn.clicked.connect(self.browse_thermal_srts)
         _t_srt_lay.addWidget(self.thermal_srt_paths_edit)
         _t_srt_lay.addWidget(thermal_srt_browse_btn)
+        self.thermal_srt_approx_btn = self._approximate_button(
+            "No SRT? Approximate the frame times from the flight log: the "
+            "log marks when video was recorded, and the frames are spread "
+            "evenly over it. For a first look - the whole video may be off "
+            "by a second or so, which is some metres along the flight.")
+        self.thermal_srt_approx_btn.clicked.connect(
+            lambda: self.approximate_srt("t"))
+        _t_srt_lay.addWidget(self.thermal_srt_approx_btn)
         thermal_layout.addRow("SRT Files:", self._thermal_srt_field)
         self._thermal_srt_label = thermal_layout.labelForField(self._thermal_srt_field)
 
@@ -381,6 +524,14 @@ class InputTabMixin:
         rgb_srt_browse_btn.clicked.connect(self.browse_rgb_srts)
         _r_srt_lay.addWidget(self.rgb_srt_paths_edit)
         _r_srt_lay.addWidget(rgb_srt_browse_btn)
+        self.rgb_srt_approx_btn = self._approximate_button(
+            "No SRT? Approximate the frame times from the flight log: the "
+            "log marks when video was recorded, and the frames are spread "
+            "evenly over it. For a first look - the whole video may be off "
+            "by a second or so, which is some metres along the flight.")
+        self.rgb_srt_approx_btn.clicked.connect(
+            lambda: self.approximate_srt("w"))
+        _r_srt_lay.addWidget(self.rgb_srt_approx_btn)
         rgb_layout.addRow("SRT Files:", self._rgb_srt_field)
         self._rgb_srt_label = rgb_layout.labelForField(self._rgb_srt_field)
 
@@ -551,8 +702,27 @@ class InputTabMixin:
         airdata_row.setContentsMargins(0, 0, 0, 0)
         airdata_row.addWidget(self.airdata_path_edit)
         airdata_row.addWidget(airdata_browse_btn)
+        self.airdata_approx_btn = self._approximate_button(
+            "No flight log? Approximate one from the SRT files: DJI writes "
+            "position, height and - on newer drones - the gimbal's angles "
+            "into the SRT. Coarser than the log (positions are smoothed, a "
+            "missing heading is taken from the direction of travel); for a "
+            "first look. SRTs without positions cannot be used.")
+        self.airdata_approx_btn.clicked.connect(self.approximate_airdata)
+        airdata_row.addWidget(self.airdata_approx_btn)
         airdata_field_layout.addLayout(airdata_row)
         airdata_field_layout.addWidget(airdata_label)
+        # What of the flight's inputs is approximated (core.flight_log_approx)
+        self.approximated_label = QLabel("")
+        self.approximated_label.setWordWrap(True)
+        self.approximated_label.setStyleSheet(
+            "color: #b35900; font-size: 10px;")
+        self.approximated_label.setVisible(False)
+        airdata_field_layout.addWidget(self.approximated_label)
+        for edit in (self.airdata_path_edit, self.thermal_srt_paths_edit,
+                     self.rgb_srt_paths_edit):
+            edit.textChanged.connect(
+                lambda _text: self._refresh_approximated_label())
         airdata_field_layout.addWidget(self._airdata_exif_info_label)
         common_layout.addRow("AirData CSV:", airdata_field)
 

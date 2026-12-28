@@ -400,6 +400,22 @@ def _frames_reextracted(config: Dict[str, Any], modality: str,
         log_fn("Now out of date after re-extracting the frames: " + ", ".join(stale))
 
 
+def _warn_approximated_inputs(config: Dict[str, Any], log_fn) -> None:
+    """Say in the log of an extraction that an SRT or the flight log it
+    reads was approximated (core.flight_log_approx): what comes out is
+    for a first look."""
+    from .core import flight_log_approx
+
+    target_folder = config.get("target_folder", "")
+    if not target_folder:
+        return
+    for line in flight_log_approx.warnings(
+            target_folder, config.get("thermal_srt_paths") or (),
+            config.get("rgb_srt_paths") or (),
+            config.get("airdata_path") or ""):
+        log_fn(f"WARNING: {line}")
+
+
 def _dataset_labels_onto_frames(config: Dict[str, Any], log_fn=None) -> None:
     """For a flight of the BAMBI dataset whose labels were asked for: put
     them on the frames that were just extracted.
@@ -1015,6 +1031,7 @@ class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
             log_fn("=" * 50)
             log_fn("Extracting THERMAL frames...")
             log_fn("=" * 50)
+            _warn_approximated_inputs(config, log_fn)
 
         # Check for cancellation before starting
         if cancel_check and cancel_check():
@@ -1295,6 +1312,7 @@ class BambiProcessor(SurveyAnalyticsMixin, SurveyGridMixin,
             log_fn("=" * 50)
             log_fn("Extracting RGB frames...")
             log_fn("=" * 50)
+            _warn_approximated_inputs(config, log_fn)
 
         # Check for cancellation before starting
         if cancel_check and cancel_check():
